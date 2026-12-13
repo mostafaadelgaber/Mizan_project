@@ -1,0 +1,2308 @@
+# -*- coding: utf-8 -*-
+"""Invoice matching engine (pure logic, no GUI).
+
+Moved as-is from invoice_matcher.py: Decimal-based accounting matching, Arabic
+normalization, synonym column mapping, report workbooks and review history.
+Changes: storage moved to %APPDATA%, progress callback is stage-numbered.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+import warnings
+import zipfile
+from collections import Counter, defaultdict, deque
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_UP
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable, Optional
+
+import pandas as pd
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from core.paths import app_data_dir
+
+APP_TITLE = "invoice matcher"
+APP_SUBTITLE = "أداة مطابقة الفواتير"
+FOOTER_TEXT = "Version 0.9_11122026  |  mostafaadel"
+
+SOURCE_TYPES = ["SAP", "الفاتورة الإلكترونية", "إكسل التفريغ"]
+SOURCE_SAP, SOURCE_EINV, SOURCE_DUMP = SOURCE_TYPES
+TRANSACTION_TYPES = ["بيع (Sales)", "شراء (Purchases)"]
+PARTY_SIMILARITY_THRESHOLD = 0.65
+
+# Unified standard column names used inside the report
+COL_DATE = "التاريخ"
+COL_INVOICE = "رقم الفاتورة"
+COL_PARTY = "اسم العميل / المورد"
+COL_TAX_ID = "رقم التسجيل"
+COL_EXEMPT_NET = "إجمالي المعفي"
+COL_TAXABLE_NET = "إجمالي الخاضع"
+COL_NET = "المبلغ الصافي"
+COL_WHT_DISCOUNT = "الخصم تحت حساب الضريبة"
+COL_INVOICE_DISCOUNT = "خصم الفاتورة"
+COL_EXTRA_DISCOUNT = "خصم إضافي"
+COL_TABLE_TAX = "ضريبة الجدول النسبية"
+COL_OTHER_FEES = "الرسوم الأخرى"
+COL_VAT = "الضريبة"
+COL_TOTAL = "الإجمالي"
+COL_DOC_TYPE = "نوع المستند"
+COL_STATUS = "الحالة"
+COL_CURRENCY = "العملة"
+COL_ITEMS = "الأصناف"
+COL_MONTH = "الشهر"
+
+EXTRA_FINANCIAL_COLUMNS = [
+    COL_WHT_DISCOUNT,
+    COL_INVOICE_DISCOUNT,
+    COL_EXTRA_DISCOUNT,
+    COL_TABLE_TAX,
+    COL_OTHER_FEES,
+]
+
+# Columns the user can choose to compare (also the report column order)
+COMPARABLE_COLUMNS = [
+    COL_DATE,
+    COL_INVOICE,
+    COL_PARTY,
+    COL_TAX_ID,
+    COL_NET,
+    COL_WHT_DISCOUNT,
+    COL_INVOICE_DISCOUNT,
+    COL_EXTRA_DISCOUNT,
+    COL_TABLE_TAX,
+    COL_OTHER_FEES,
+    COL_VAT,
+    COL_TOTAL,
+]
+
+REPORT_SOURCE_COL = "المصدر"
+REPORT_NOTE_COL = "شرح الحالة والاختلاف"
+
+SHEET_DETAILS = "تفاصيل الاختلافات والتكرار"
+SHEET_SUMMARY = "ملخص الإحصائيات"
+SHEET_MATCHED = "الفواتير المطابقة (100%)"
+SHEET_MASTER = "الشيت المجمع"
+SHEET_MULTIMONTH = "التقرير المجمع للشهور"
+SHEET_LOG = "LOG"
+
+SCHEMA_SAP = "قالب SAP الثابت"
+SCHEMA_EINV = "قالب الفاتورة الإلكترونية الثابت"
+
+STRICT_COLUMNS = frozenset({COL_DATE, COL_INVOICE, COL_TAX_ID})
+AMOUNT_COLUMNS = frozenset({
+    COL_EXEMPT_NET,
+    COL_TAXABLE_NET,
+    COL_NET,
+    COL_WHT_DISCOUNT,
+    COL_INVOICE_DISCOUNT,
+    COL_EXTRA_DISCOUNT,
+    COL_TABLE_TAX,
+    COL_OTHER_FEES,
+    COL_VAT,
+    COL_TOTAL,
+})
+BLOCK_COLUMN_PRIORITY = (COL_INVOICE, COL_TAX_ID, COL_DATE)
+VALID_STATUSES = ("valid", "صحيح", "معتمد")
+
+RAW_PREFIX = "_raw_"
+RAW_TAX_TYPE = RAW_PREFIX + "نوع الضريبة"
+RAW_TAX_RATE = RAW_PREFIX + "فئة الضريبة"
+
+MIN_PAIR_SCORE = 1.5
+TEXT_SIMILARITY_THRESHOLD = 0.90
+HEADER_SCAN_ROWS = 20
+
+# Fixed SAP template (24 columns)
+SAP_FIXED_HEADERS = [
+    "نوع المستند", "نوع الضريبة", "نوع سلع الجدول", "رقم الفاتورة", "اسم العميل",
+    "رقم التسجيل الضريبي للعميل", "رقم الملف الضريبي للعميل", "العنوان", "الرقم القومي",
+    "رقم الموبيل", "تاريخ الفاتورة", "إسم المنتج", "كود المنتج", "نوع البيان",
+    "نوع السلعة", "وحدة قياس المنتج", "سعر الوحدة", "فئة الضريبة", "كمية المنتج",
+    "المبلغ الإجمالي", "قيمة الخصم", "المبلغ الصافي", "قيمة الضريبة", "إجمالي",
+]
+
+# Fixed e-invoice template (22+ columns including additional financial columns)
+EINV_FIXED_HEADERS = [
+    "مسلسل", "تفاصيل", "نوع المستند", "نسخة المستند", "الحالة",
+    "تاريخ الإصدار", "تاريخ التقديم", "عملة الفاتورة", "قيمة الفاتورة",
+    "ضريبة القيمة المضافة", "إجمالى الفاتورة", "الرقم الداخلى", "الرقم الإلكترونى",
+    "الرقم الضريبى للبائع", "إسم البائع", "عنوان البائع",
+    "الرقم الضريبى للمشترى", "إسم المشترى", "عنوان المشترى",
+    "مرجع طلب الشراء", "مرجع طلب المبيعات", "الرابط الخارجى",
+    "الخصم تحت حساب الضريبة", "خصم الفاتورة", "خصم إضافي",
+    "ضريبة الجدول النسبية", "الرسوم الأخرى",
+]
+
+SAP_COLUMN_MAP = {
+    "رقم الفاتورة": COL_INVOICE,
+    "تاريخ الفاتورة": COL_DATE,
+    "اسم العميل": COL_PARTY,
+    "رقم التسجيل الضريبي للعميل": COL_TAX_ID,
+    "المبلغ الصافي": COL_NET,
+    "قيمة الضريبة": COL_VAT,
+    "إجمالي": COL_TOTAL,
+    "نوع المستند": COL_DOC_TYPE,
+    "إسم المنتج": COL_ITEMS,
+    "الخصم تحت حساب الضريبة": COL_WHT_DISCOUNT,
+    "خصم الفاتورة": COL_INVOICE_DISCOUNT,
+    "خصم إضافي": COL_EXTRA_DISCOUNT,
+    "ضريبة الجدول النسبية": COL_TABLE_TAX,
+    "الرسوم الأخرى": COL_OTHER_FEES,
+}
+
+SAP_META_COLUMNS = {
+    "نوع الضريبة", "نوع سلع الجدول", "رقم الملف الضريبي للعميل", "العنوان",
+    "الرقم القومي", "رقم الموبيل", "كود المنتج", "نوع البيان", "نوع السلعة",
+    "وحدة قياس المنتج", "سعر الوحدة", "فئة الضريبة", "كمية المنتج",
+    "المبلغ الإجمالي", "قيمة الخصم",
+}
+
+SAP_RAW_EXTRAS = ("نوع الضريبة", "فئة الضريبة", "المبلغ الإجمالي", "قيمة الخصم")
+
+EINV_META_COLUMNS = {
+    "مسلسل", "نسخة المستند", "تاريخ التقديم", "الرقم الإلكترونى",
+    "الرقم الضريبى للبائع", "إسم البائع", "عنوان البائع",
+    "الرقم الضريبى للمشترى", "إسم المشترى", "عنوان المشترى",
+    "مرجع طلب الشراء", "مرجع طلب المبيعات", "الرابط الخارجى",
+}
+
+ACCOUNTING_SYNONYMS: dict[str, list[str]] = {
+    COL_DATE: [
+        "تاريخ", "التاريخ", "تاريخ الفاتورة", "تاريخ المستند", "تاريخ الإصدار", "تاريخ التقديم",
+        "date", "inv date", "posting date", "doc date", "issue date", "submission date",
+    ],
+    COL_INVOICE: [
+        "فاتوره", "الفاتوره", "فاتورة", "الفاتورة", "رقم الفاتورة", "رقم الفاتوره",
+        "رقم المستند", "رقم فاتورة المورد", "رقم المستند (رقم فاتورة المورد)", "الرقم الداخلي",
+        "الرقم الداخلى", "رقم الإيصال", "invoice", "invoice no", "inv no",
+        "doc no", "document", "internal id", "internalid",
+    ],
+    COL_TAX_ID: [
+        "تسجيل", "رقم التسجيل", "التسجيل الضريبي", "رقم التسجيل الضريبي", "رقم التسجيل الضريبي للعميل",
+        "البطاقة الضريبية", "رقم تسجيل البائع", "رقم تسجيل المشتري", "الرقم الضريبى للمشترى",
+        "الرقم الضريبى للبائع", "الرقم الضريبي", "الرقم الضريبى",
+        "tax id", "vat reg", "vat no", "reg no", "tin", "registration",
+    ],
+    COL_NET: [
+        "المبلغ الصافي", "قيمة الفاتورة", "صافي القيمة", "صافي", "القيمة بعد الخصم", "القيمه بعد الخصم",
+        "صافي المبلغ", "net", "net amount", "subtotal",
+    ],
+    COL_WHT_DISCOUNT: [
+        "الخصم تحت حساب الضريبة", "خصم تحت حساب الضريبة", "تحت حساب الضريبة",
+        "ضريبة الخصم", "خصم المنبع", "خصم ارباح تجارية وصناعية", "خصم أرباح تجارية وصناعية",
+        "sum of ا ت ص", "ا ت ص", "ا.ت.ص", "أ.ت.ص", "أ ت ص", "withholding tax", "wht",
+    ],
+    COL_INVOICE_DISCOUNT: [
+        "خصم الفاتورة", "الخصم التجاري", "خصم تجاري", "invoice discount", "trade discount",
+    ],
+    COL_EXTRA_DISCOUNT: [
+        "خصم إضافي", "خصم اضافي", "الخصم الإضافي", "الخصم الاضافي", "extra discount", "additional discount",
+    ],
+    COL_TABLE_TAX: [
+        "ضريبة الجدول النسبية", "ضريبة الجدول", "ضريبة جدول", "سلع الجدول", "table tax", "schedule tax",
+    ],
+    COL_OTHER_FEES: [
+        "الرسوم الأخرى", "الرسوم الاخرى", "رسوم أخرى", "رسوم اخرى", "مصاريف أخرى", "مصاريف اخرى",
+        "other charges", "other fees",
+    ],
+    COL_VAT: [
+        "ضريبة", "الضريبة", "ضريبه", "الضريبه", "ضريبة القيمة المضافة", "قيمة الضريبة",
+        "إجمالي الضريبة", "ض.ق.م", "ض ق م", "ض.ق.م.", "ضريبة ق.م", "vat", "tax", "vat amount",
+        "tax amount", "total tax",
+    ],
+    COL_TOTAL: [
+        "اجمالي", "الإجمالي", "لاجمالي", "الاجمالي", "إجمالي الفاتورة", "إجمالى الفاتورة",
+        "الإجمالي الكلي", "إجمالي", "إجمالى", "الإجمالى", "اجمالي القيمة", "إجمالي المبيعات",
+        "المبلغ", "total", "amount", "gross", "total amount", "grand total",
+    ],
+    COL_PARTY: [
+        "العميل", "اسم العميل", "المورد", "اسم المورد", "الشركة", "اسم البائع", "إسم البائع",
+        "اسم المشترى", "إسم المشترى", "اسم المشتري", "الاسم", "العميل / المورد", "العميل/المورد",
+        "customer", "vendor", "client", "name", "vendor/customer", "issuer name", "receiver name",
+    ],
+    COL_MONTH: ["الشهر", "month"],
+    COL_DOC_TYPE: ["نوع المستند", "document type", "doc type"],
+    COL_STATUS: ["الحالة", "status"],
+    COL_CURRENCY: ["عملة الفاتورة", "العملة", "currency"],
+    COL_ITEMS: ["إسم المنتج", "اسم المنتج", "اسم الصنف", "الصنف", "المنتج", "البيان", "item name", "description"],
+}
+
+HEADER_KEYWORDS = (
+    "فاتور", "تاريخ", "التاريخ", "تسجيل", "ضريب", "اجمال", "داخلي", "اصدار",
+    "مستند", "منتج", "صافي", "خصم", "رسوم", "invoice", "date", "vat", "total", "internal",
+)
+
+
+# =============================================================================
+# 2) Text, number and date helpers
+# =============================================================================
+
+_DIGIT_TRANSLATION = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "0123456789" * 2)
+_LETTER_TRANSLATION = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي"})
+_DIACRITICS_RE = re.compile("[\u064B-\u065F\u0670\u0640]")
+_PUNCTUATION_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
+_ILLEGAL_XML_RE = re.compile(r"[\000-\010\013\014\016-\037]")
+_NUMBER_RE = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
+_ISO_DATE_RE = re.compile(r"^\s*(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
+_PERIOD_RE = re.compile(r"^(20\d{2})[-/](0[1-9]|1[0-2])$")
+
+_DECIMAL_CONTEXT = Context(prec=60)
+_TWO_PLACES = Decimal("0.01")
+_ZERO = Decimal("0")
+_EXCEL_EPOCH = datetime(1899, 12, 30)
+
+
+def _is_blank(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+@lru_cache(maxsize=100_000)
+def _normalize_text_cached(text: str) -> str:
+    result = text.translate(_DIGIT_TRANSLATION).strip().lower()
+    result = _DIACRITICS_RE.sub("", result)
+    result = result.translate(_LETTER_TRANSLATION)
+    return " ".join(result.split())
+
+
+def normalize_arabic_text(text: object) -> str:
+    if _is_blank(text):
+        return ""
+    return _normalize_text_cached(str(text))
+
+
+@lru_cache(maxsize=100_000)
+def _normalize_party_cached(text: str) -> str:
+    cleaned = _normalize_text_cached(text)
+    cleaned = _PUNCTUATION_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def normalize_party_name(text: object) -> str:
+    if _is_blank(text):
+        return ""
+    return _normalize_party_cached(str(text))
+
+
+def party_similarity_ratio(name_a: str, name_b: str) -> float:
+    na, nb = normalize_party_name(name_a), normalize_party_name(name_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio()
+
+
+def party_similarity_percent(name_a: str, name_b: str) -> float:
+    return round(party_similarity_ratio(name_a, name_b) * 100.0, 1)
+
+
+@lru_cache(maxsize=200_000)
+def parse_decimal(text: str) -> Optional[Decimal]:
+    cleaned = text.translate(_DIGIT_TRANSLATION).replace("٫", ".").replace("٬", ",").strip()
+    if cleaned.startswith("(") and cleaned.endswith(")") and len(cleaned) > 2:
+        cleaned = "-" + cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+    if _THOUSANDS_RE.match(cleaned):
+        cleaned = cleaned.replace(",", "")
+    if not _NUMBER_RE.match(cleaned):
+        return None
+    try:
+        number = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def to_decimal(value: object) -> Decimal:
+    if _is_blank(value):
+        return _ZERO
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else _ZERO
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = Decimal(str(value))
+            return number if number.is_finite() else _ZERO
+        except InvalidOperation:
+            return _ZERO
+    parsed = parse_decimal(str(value))
+    return parsed if parsed is not None else _ZERO
+
+
+def format_decimal(number: Decimal) -> str:
+    try:
+        rounded = number.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP, context=_DECIMAL_CONTEXT)
+    except InvalidOperation:
+        return "0"
+    text = f"{rounded:f}"
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def normalize_cell(value: object, *, strip_id_separators: bool = False) -> str:
+    if _is_blank(value):
+        return ""
+    text = _ILLEGAL_XML_RE.sub("", " ".join(str(value).split()))
+    if strip_id_separators:
+        text = text.replace("-", "").replace(" ", "")
+    number = parse_decimal(text)
+    if number is not None:
+        return format_decimal(number)
+    return text
+
+
+def normalize_invoice_id(value: object) -> str:
+    """Normalize an invoice number (whitespace, digits, trailing '.0')."""
+    if _is_blank(value):
+        return ""
+    text = _ILLEGAL_XML_RE.sub("", " ".join(str(value).split())).translate(_DIGIT_TRANSLATION)
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
+    return text.strip()
+
+
+def normalize_period(period_text: str, fallback_dates: Optional[list[str]] = None) -> str:
+    cleaned = (period_text or "").translate(_DIGIT_TRANSLATION).strip().replace("/", "-")
+    match = _PERIOD_RE.match(cleaned)
+    if match:
+        return f"{match.group(1)}-{match.group(2)}"
+    if fallback_dates:
+        periods = [d[:7] for d in fallback_dates if isinstance(d, str) and len(d) >= 7 and _PERIOD_RE.match(d[:7])]
+        if periods:
+            return Counter(periods).most_common(1)[0][0]
+    return datetime.now().strftime("%Y-%m")
+
+
+def _date_from_number(number: float) -> Optional[str]:
+    if number.is_integer() and 19000101 <= number <= 21001231:
+        try:
+            return datetime.strptime(str(int(number)), "%Y%m%d").strftime("%Y-%m-%d")
+        except ValueError:
+            return None
+    if 20000 <= number <= 80000:
+        try:
+            return (_EXCEL_EPOCH + timedelta(days=number)).strftime("%Y-%m-%d")
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+@lru_cache(maxsize=50_000)
+def _normalize_date_text(text: str) -> str:
+    if not text:
+        return ""
+    text = text.translate(_DIGIT_TRANSLATION)
+    number = parse_decimal(text)
+    if number is not None:
+        return _date_from_number(float(number)) or text
+    match = _ISO_DATE_RE.match(text)
+    if match:
+        try:
+            return date(int(match[1]), int(match[2]), int(match[3])).isoformat()
+        except ValueError:
+            pass
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parsed = pd.to_datetime(text, dayfirst=True, errors="coerce")
+    if pd.isna(parsed):
+        return text
+    return parsed.strftime("%Y-%m-%d")
+
+
+def normalize_date(value: object) -> str:
+    if _is_blank(value):
+        return ""
+    try:
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%d")
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return _date_from_number(float(value)) or normalize_cell(value)
+    except (ValueError, OverflowError):
+        pass
+    return _normalize_date_text(" ".join(str(value).split()))
+
+
+def _build_synonym_index() -> list[tuple[str, str, Optional[re.Pattern]]]:
+    index = []
+    for standard_name, synonyms in ACCOUNTING_SYNONYMS.items():
+        for synonym in synonyms:
+            normalized = normalize_arabic_text(synonym)
+            pattern = (
+                re.compile(rf"(?<![a-z0-9]){re.escape(normalized)}(?![a-z0-9])")
+                if synonym.isascii() else None
+            )
+            index.append((standard_name, normalized, pattern))
+    return index
+
+
+_SYNONYM_INDEX = sorted(_build_synonym_index(), key=lambda item: -len(item[1]))
+_EXACT_SYNONYMS: dict[str, str] = {}
+for _std, _syn, _pattern in _SYNONYM_INDEX:
+    _EXACT_SYNONYMS.setdefault(_syn, _std)
+
+
+@lru_cache(maxsize=4096)
+def map_to_standard_column(column_name: str) -> tuple[str, bool]:
+    """Return (standard name, recognized?) for a raw column header."""
+    cleaned = " ".join(str(column_name).split())
+    normalized = normalize_arabic_text(cleaned)
+
+    exact = _EXACT_SYNONYMS.get(normalized)
+    if exact:
+        return exact, True
+
+    for standard_name, synonym, pattern in _SYNONYM_INDEX:
+        if pattern is not None:
+            if pattern.search(normalized):
+                return standard_name, True
+        elif synonym in normalized:
+            return standard_name, True
+
+    best_name, best_ratio = cleaned, 0.0
+    for standard_name, synonym, _pattern in _SYNONYM_INDEX:
+        matcher = difflib.SequenceMatcher(None, normalized, synonym)
+        if matcher.real_quick_ratio() > 0.82 and matcher.quick_ratio() > 0.82:
+            ratio = matcher.ratio()
+            if ratio > 0.82 and ratio > best_ratio:
+                best_ratio, best_name = ratio, standard_name
+    return best_name, best_ratio > 0.82
+
+
+# =============================================================================
+# 3) File loading (Excel & CSV) and schema detection
+# =============================================================================
+
+class ComparisonError(Exception):
+    """Expected error with a user-friendly message."""
+
+
+@dataclass
+class LoadedSource:
+    path: Path
+    source_type: str
+    transaction_type: str
+    schema_detected: str
+    sheets_read: list[str]
+    raw_row_count: int
+    raw_columns: list[str]
+    mapped_columns: dict[str, str]
+    unknown_columns: list[str]
+    frame: pd.DataFrame
+
+
+def _detect_header_row(raw: pd.DataFrame) -> tuple[int, bool]:
+    for position in range(min(HEADER_SCAN_ROWS, len(raw))):
+        values = [str(v) for v in raw.iloc[position].tolist() if not _is_blank(v)]
+        row_text = normalize_arabic_text(" ".join(values))
+        if sum(1 for keyword in HEADER_KEYWORDS if keyword in row_text) >= 2:
+            return position, True
+    return 0, False
+
+
+def _read_csv_with_fallback(path: Path) -> pd.DataFrame:
+    for encoding in ("utf-8-sig", "utf-8", "cp1256", "windows-1256", "latin1"):
+        try:
+            return pd.read_csv(path, header=None, dtype=object, encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ComparisonError(f"تعذرت قراءة ترميز ملف CSV «{path.name}».")
+
+
+def _read_xlsx_streaming(path: Path) -> tuple[Optional[pd.DataFrame], int, list[str]]:
+    """Stream .xlsx rows with openpyxl read_only mode to reduce memory usage."""
+    sheets_read: list[str] = []
+    fallback: Optional[tuple[pd.DataFrame, int]] = None
+    wb = None
+    try:
+        wb = load_workbook(filename=path, read_only=True, data_only=True)
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows_buf: list[list[object]] = []
+            max_cols = 0
+            for r_idx, row_vals in enumerate(ws.iter_rows(values_only=True)):
+                if r_idx > 250_000:
+                    break
+                row_list = list(row_vals)
+                if any(v is not None and str(v).strip() != "" for v in row_list):
+                    rows_buf.append(row_list)
+                    if len(row_list) > max_cols:
+                        max_cols = len(row_list)
+            if not rows_buf or max_cols == 0:
+                continue
+            padded = [r + [None] * (max_cols - len(r)) for r in rows_buf]
+            raw_sheet = pd.DataFrame(padded).dropna(how="all").dropna(axis=1, how="all")
+            if raw_sheet.empty:
+                continue
+            sheets_read.append(sheet_name)
+            raw_sheet = raw_sheet.reset_index(drop=True)
+            raw_sheet.columns = range(raw_sheet.shape[1])
+            sheet_header_row, found = _detect_header_row(raw_sheet)
+            if found:
+                return raw_sheet, sheet_header_row, sheets_read
+            if fallback is None:
+                fallback = (raw_sheet, sheet_header_row)
+    except Exception:
+        return None, 0, sheets_read
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+    if fallback is not None:
+        return fallback[0], fallback[1], sheets_read
+    return None, 0, sheets_read
+
+
+def _identify_schema(headers: list[str], user_hint: str) -> str:
+    norm_headers = {normalize_arabic_text(h) for h in headers if h}
+    sap_hits = sum(1 for h in SAP_FIXED_HEADERS if normalize_arabic_text(h) in norm_headers)
+    einv_hits = sum(1 for h in EINV_FIXED_HEADERS if normalize_arabic_text(h) in norm_headers)
+    internal_id = normalize_arabic_text("الرقم الداخلى")
+    electronic_id = normalize_arabic_text("الرقم الإلكترونى")
+    if einv_hits >= 8 and (internal_id in norm_headers or electronic_id in norm_headers):
+        return SCHEMA_EINV
+    if (
+        sap_hits >= 10
+        and normalize_arabic_text("رقم الفاتورة") in norm_headers
+        and normalize_arabic_text("المبلغ الصافي") in norm_headers
+    ):
+        return SCHEMA_SAP
+    return f"هيكل عام ({user_hint})"
+
+
+def _find_column(df: pd.DataFrame, header: str) -> Optional[str]:
+    target = normalize_arabic_text(header)
+    return next((c for c in df.columns if normalize_arabic_text(c) == target), None)
+
+
+def _detect_einv_direction(df: pd.DataFrame, transaction_type: str = "") -> str:
+    """Detect whether an e-invoice file is 'sales' or 'purchases'."""
+    tx_norm = normalize_arabic_text(transaction_type)
+    if "شراء" in tx_norm or "purchase" in tx_norm:
+        return "purchases"
+    if "بيع" in tx_norm or "sale" in tx_norm:
+        return "sales"
+
+    seller_col = _find_column(df, "الرقم الضريبى للبائع")
+    buyer_col = _find_column(df, "الرقم الضريبى للمشترى")
+    if not seller_col or not buyer_col:
+        return "sales"
+    sellers = [normalize_cell(v, strip_id_separators=True) for v in df[seller_col] if not _is_blank(v)]
+    buyers = [normalize_cell(v, strip_id_separators=True) for v in df[buyer_col] if not _is_blank(v)]
+    top_seller = Counter(sellers).most_common(1)[0][1] if sellers else 0
+    top_buyer = Counter(buyers).most_common(1)[0][1] if buyers else 0
+    return "sales" if top_seller >= top_buyer else "purchases"
+
+
+def _map_fixed_schema(
+    raw_df: pd.DataFrame,
+    column_map: dict[str, str],
+    meta_columns: set[str],
+    meta_label: str,
+) -> tuple[dict[str, pd.Series], dict[str, str], list[str]]:
+    standardized: dict[str, pd.Series] = {}
+    mapped: dict[str, str] = {}
+    unknown: list[str] = []
+    norm_map = {normalize_arabic_text(k): v for k, v in column_map.items()}
+    norm_meta = {normalize_arabic_text(m) for m in meta_columns}
+    for orig_col in raw_df.columns:
+        norm = normalize_arabic_text(orig_col)
+        std = norm_map.get(norm)
+        if not std:
+            syn_std, recognized = map_to_standard_column(orig_col)
+            if recognized and syn_std in EXTRA_FINANCIAL_COLUMNS:
+                std = syn_std
+        if std:
+            mapped[orig_col] = std
+            standardized.setdefault(std, raw_df[orig_col])
+        elif norm in norm_meta:
+            mapped[orig_col] = f"{meta_label} ({orig_col})"
+        else:
+            unknown.append(orig_col)
+    return standardized, mapped, unknown
+
+
+def load_invoice_file(
+    path: Path,
+    user_source_type: str,
+    transaction_type: str = "",
+) -> LoadedSource:
+    if not path.exists() or not path.is_file():
+        raise ComparisonError(f"الملف «{path.name}» غير موجود أو لا يمكن الوصول إليه.")
+    if path.stat().st_size == 0:
+        raise ComparisonError(f"الملف «{path.name}» فارغ (حجمه 0 بايت).")
+
+    sheets_read: list[str] = []
+    raw: Optional[pd.DataFrame] = None
+    header_row = 0
+
+    if path.suffix.lower() == ".csv":
+        raw = _read_csv_with_fallback(path)
+        raw = raw.dropna(how="all").dropna(axis=1, how="all")
+        if raw.empty:
+            raise ComparisonError(f"ملف CSV «{path.name}» فارغ.")
+        raw = raw.reset_index(drop=True)
+        raw.columns = range(raw.shape[1])
+        header_row, _ = _detect_header_row(raw)
+        sheets_read.append("CSV_Data")
+    elif path.suffix.lower() == ".xlsx":
+        raw, header_row, sheets_read = _read_xlsx_streaming(path)
+
+    if raw is None:
+        fallback: Optional[tuple[pd.DataFrame, int]] = None
+        sheets_read = []
+        try:
+            with pd.ExcelFile(path) as workbook:
+                for sheet_name in workbook.sheet_names:
+                    raw_sheet = workbook.parse(sheet_name, header=None, dtype=object)
+                    raw_sheet = raw_sheet.dropna(how="all").dropna(axis=1, how="all")
+                    if raw_sheet.empty:
+                        continue
+                    sheets_read.append(sheet_name)
+                    raw_sheet = raw_sheet.reset_index(drop=True)
+                    raw_sheet.columns = range(raw_sheet.shape[1])
+                    sheet_header_row, found = _detect_header_row(raw_sheet)
+                    if found:
+                        raw, header_row = raw_sheet, sheet_header_row
+                        break
+                    if fallback is None:
+                        fallback = (raw_sheet, sheet_header_row)
+        except Exception as exc:
+            raise ComparisonError(f"تعذرت قراءة ملف Excel «{path.name}»؛ قد يكون تالفاً أو محمياً.") from exc
+        if raw is None:
+            if fallback is None:
+                raise ComparisonError(f"الملف «{path.name}» فارغ ولا يحتوي على بيانات.")
+            raw, header_row = fallback
+
+    if header_row >= len(raw):
+        raise ComparisonError(f"صف العناوين خارج نطاق البيانات في الملف «{path.name}».")
+
+    headers_raw = raw.iloc[header_row].tolist()
+    body = raw.iloc[header_row + 1:].reset_index(drop=True)
+
+    col_series: dict[str, pd.Series] = {}
+    clean_headers: list[str] = []
+    for pos, header in enumerate(headers_raw):
+        if pos >= body.shape[1]:
+            continue
+        name = "" if _is_blank(header) else " ".join(str(header).split())
+        if not name:
+            continue
+        clean_headers.append(name)
+        if name not in col_series:
+            col_series[name] = body.iloc[:, pos]
+
+    if not col_series:
+        raise ComparisonError(f"لم يتم العثور على عناوين أعمدة واضحة في «{path.name}».")
+
+    raw_df = pd.DataFrame(col_series).dropna(how="all").reset_index(drop=True)
+    if raw_df.empty:
+        raise ComparisonError(f"الملف «{path.name}» لا يحتوي على صفوف بيانات تحت العناوين.")
+
+    schema_detected = _identify_schema(clean_headers, user_source_type)
+    mapped_columns: dict[str, str] = {}
+    unknown_columns: list[str] = []
+    standardized_data: dict[str, pd.Series] = {}
+
+    if schema_detected == SCHEMA_SAP:
+        standardized_data, mapped_columns, unknown_columns = _map_fixed_schema(
+            raw_df, SAP_COLUMN_MAP, SAP_META_COLUMNS, "بيان تفصيلي",
+        )
+        for extra in SAP_RAW_EXTRAS:
+            col_match = _find_column(raw_df, extra)
+            if col_match:
+                standardized_data[f"{RAW_PREFIX}{extra}"] = raw_df[col_match]
+
+    elif schema_detected == SCHEMA_EINV:
+        direction = _detect_einv_direction(raw_df, transaction_type)
+        is_sales = direction == "sales"
+        party_source = "إسم المشترى" if is_sales else "إسم البائع"
+        tax_source = "الرقم الضريبى للمشترى" if is_sales else "الرقم الضريبى للبائع"
+        schema_detected += " (مبيعات)" if is_sales else " (مشتريات)"
+        einv_map = {
+            "الرقم الداخلى": COL_INVOICE,
+            "تاريخ الإصدار": COL_DATE,
+            party_source: COL_PARTY,
+            tax_source: COL_TAX_ID,
+            "قيمة الفاتورة": COL_NET,
+            "ضريبة القيمة المضافة": COL_VAT,
+            "إجمالى الفاتورة": COL_TOTAL,
+            "نوع المستند": COL_DOC_TYPE,
+            "الحالة": COL_STATUS,
+            "عملة الفاتورة": COL_CURRENCY,
+            "تفاصيل": COL_ITEMS,
+            "الخصم تحت حساب الضريبة": COL_WHT_DISCOUNT,
+            "خصم الفاتورة": COL_INVOICE_DISCOUNT,
+            "خصم إضافي": COL_EXTRA_DISCOUNT,
+            "ضريبة الجدول النسبية": COL_TABLE_TAX,
+            "الرسوم الأخرى": COL_OTHER_FEES,
+        }
+        standardized_data, mapped_columns, unknown_columns = _map_fixed_schema(
+            raw_df, einv_map, EINV_META_COLUMNS, "بيان مرجعي",
+        )
+
+    else:
+        for orig_col in raw_df.columns:
+            std_name, recognized = map_to_standard_column(orig_col)
+            if recognized:
+                mapped_columns[orig_col] = std_name
+                standardized_data.setdefault(std_name, raw_df[orig_col])
+            else:
+                unknown_columns.append(orig_col)
+                standardized_data.setdefault(orig_col, raw_df[orig_col])
+
+    final_df = pd.DataFrame(standardized_data).reset_index(drop=True)
+    key_cols = [c for c in (COL_INVOICE, COL_DATE, COL_PARTY) if c in final_df.columns]
+    if key_cols:  # pivot "Grand Total" / empty trailer rows are not invoices
+        no_key = pd.concat([final_df[c].map(_is_blank) for c in key_cols], axis=1).all(axis=1)
+        final_df = final_df[~no_key].reset_index(drop=True)
+    return LoadedSource(
+        path=path,
+        source_type=user_source_type,
+        transaction_type=transaction_type,
+        schema_detected=schema_detected,
+        sheets_read=sheets_read,
+        raw_row_count=len(raw_df),
+        raw_columns=clean_headers,
+        mapped_columns=mapped_columns,
+        unknown_columns=unknown_columns,
+        frame=final_df,
+    )
+
+
+# =============================================================================
+# 4) Invoice merging engine and smart matching
+# =============================================================================
+
+@dataclass(frozen=True)
+class ComparisonOptions:
+    ignore_small_cent_differences: bool = True
+    ignore_tax_id_separators: bool = True
+    ignore_minor_text_typos: bool = True
+    merge_exempt_and_taxable_lines: bool = True
+    cents_tolerance: Decimal = Decimal("0.05")
+    party_similarity_threshold: float = PARTY_SIMILARITY_THRESHOLD
+    selected_columns: tuple[str, ...] = tuple(COMPARABLE_COLUMNS)
+
+
+@dataclass
+class RowStyle:
+    kind: str                          # pair | single | dup
+    group_id: int
+    diff_columns: frozenset = frozenset()
+
+
+@dataclass
+class LogEntry:
+    timestamp: str
+    category: str
+    details: str
+
+
+@dataclass
+class DifferenceItem:
+    period: str
+    company_name: str
+    transaction_type: str
+    invoice_no: str
+    invoice_date: str
+    party_name: str
+    tax_id: str
+    diff_type: str
+    diff_value: float
+    source: str
+    note: str
+    signature: str
+
+
+@dataclass
+class ComparisonResult:
+    label_1: str
+    label_2: str
+    columns: list[str]
+    report_rows: list[dict]
+    row_styles: list[RowStyle]
+    matched_rows: list[dict]
+    logs: list[LogEntry] = field(default_factory=list)
+    compared_columns: list[str] = field(default_factory=list)
+    ignored_columns: list[str] = field(default_factory=list)
+    total_rows_1: int = 0
+    total_rows_2: int = 0
+    excluded_1: int = 0
+    excluded_2: int = 0
+    merged_invoices_1: int = 0
+    merged_invoices_2: int = 0
+    duplicates_1: int = 0
+    duplicates_2: int = 0
+    unique_1: int = 0
+    unique_2: int = 0
+    modified_count: int = 0
+    only_1_count: int = 0
+    only_2_count: int = 0
+    vat_difference: Decimal = Decimal("0")
+    total_difference: Decimal = Decimal("0")
+    error_counter: Counter = field(default_factory=Counter)
+    detected_period: str = ""
+    difference_items: list[DifferenceItem] = field(default_factory=list)
+
+    @property
+    def matched_count(self) -> int:
+        return len(self.matched_rows)
+
+    @property
+    def duplicates_count(self) -> int:
+        return self.duplicates_1 + self.duplicates_2
+
+    @property
+    def missing_count(self) -> int:
+        return self.only_1_count + self.only_2_count
+
+    @property
+    def reviewed_invoices_count(self) -> int:
+        return self.matched_count + self.modified_count + self.missing_count + self.duplicates_count
+
+    @property
+    def differences_total_count(self) -> int:
+        return self.modified_count + self.missing_count + self.duplicates_count
+
+
+def _is_similar_text(a: str, b: str, threshold: float = TEXT_SIMILARITY_THRESHOLD) -> bool:
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return (
+        matcher.real_quick_ratio() >= threshold
+        and matcher.quick_ratio() >= threshold
+        and matcher.ratio() >= threshold
+    )
+
+
+def _item_similarity_score(item_a: str, item_b: str) -> float:
+    na, nb = normalize_arabic_text(item_a), normalize_arabic_text(item_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 100.0
+    return round(difflib.SequenceMatcher(None, na, nb, autojunk=False).ratio() * 100, 1)
+
+
+class CellComparator:
+    def __init__(self, options: ComparisonOptions):
+        self.options = options
+
+    def equal(self, column: str, a: str, b: str) -> bool:
+        if a == b:
+            return True
+        if column == COL_DATE:
+            return False
+        if column == COL_PARTY:
+            if not a or not b:
+                return False
+            if normalize_party_name(a) == normalize_party_name(b):
+                return True
+            if self.options.ignore_minor_text_typos:
+                return party_similarity_ratio(a, b) >= self.options.party_similarity_threshold
+            return False
+        is_strict = column in STRICT_COLUMNS
+        number_a = None if is_strict else parse_decimal(a)
+        number_b = None if is_strict else parse_decimal(b)
+        if number_a is not None and number_b is not None:
+            return (
+                self.options.ignore_small_cent_differences
+                and abs(number_a - number_b) <= self.options.cents_tolerance
+            )
+        if not self.options.ignore_minor_text_typos or not a or not b:
+            return False
+        norm_a, norm_b = normalize_arabic_text(a), normalize_arabic_text(b)
+        if norm_a == norm_b:
+            return True
+        if is_strict or number_a is not None or number_b is not None:
+            return False
+        return len(norm_a) > 3 and _is_similar_text(norm_a, norm_b)
+
+
+def _row_key(row: dict, columns: list[str]) -> tuple:
+    return tuple(row.get(column, "") for column in columns)
+
+
+class InvoiceComparer:
+    def __init__(self, options: ComparisonOptions, progress: Callable[[str], None] = lambda _msg: None):
+        self.options = options
+        self.progress = progress
+        self.comparator = CellComparator(options)
+        self.logs: list[LogEntry] = []
+
+    def _log(self, category: str, details: str) -> None:
+        self.logs.append(LogEntry(
+            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            category=category,
+            details=details,
+        ))
+
+    @staticmethod
+    def _is_einvoice_source(source: LoadedSource) -> bool:
+        return (
+            source.schema_detected.startswith(SCHEMA_EINV)
+            or normalize_arabic_text(source.source_type) == normalize_arabic_text("الفاتورة الإلكترونية")
+        )
+
+    def _build_raw_records(
+        self,
+        source: LoadedSource,
+        label: str,
+    ) -> tuple[list[dict], int]:
+        df = source.frame
+        strip_tax = self.options.ignore_tax_id_separators
+        has_tax_type = RAW_TAX_TYPE in df.columns
+        has_tax_rate = RAW_TAX_RATE in df.columns
+        has_total = COL_TOTAL in df.columns
+        has_status = COL_STATUS in df.columns
+        is_einv = self._is_einvoice_source(source)
+
+        records: list[dict] = []
+        excluded_count = 0
+
+        for idx, row in enumerate(df.to_dict("records"), start=1):
+            inv_no = normalize_invoice_id(row.get(COL_INVOICE, ""))
+            inv_date = normalize_date(row.get(COL_DATE, ""))
+            party = normalize_cell(row.get(COL_PARTY, ""))
+            tax_id = normalize_cell(row.get(COL_TAX_ID, ""), strip_id_separators=strip_tax)
+            doc_type = normalize_cell(row.get(COL_DOC_TYPE, ""))
+            status = normalize_cell(row.get(COL_STATUS, ""))
+            currency = normalize_cell(row.get(COL_CURRENCY, ""))
+            item_name = normalize_cell(row.get(COL_ITEMS, ""))
+
+            net_val = to_decimal(row.get(COL_NET, 0))
+            wht_val = to_decimal(row.get(COL_WHT_DISCOUNT, 0))
+            inv_disc_val = to_decimal(row.get(COL_INVOICE_DISCOUNT, 0))
+            extra_disc_val = to_decimal(row.get(COL_EXTRA_DISCOUNT, 0))
+            table_tax_val = to_decimal(row.get(COL_TABLE_TAX, 0))
+            other_fees_val = to_decimal(row.get(COL_OTHER_FEES, 0))
+            vat_val = to_decimal(row.get(COL_VAT, 0))
+            tot_val = to_decimal(row.get(COL_TOTAL, 0)) if has_total else net_val + vat_val
+
+            if is_einv and has_status:
+                if status.strip().lower() != "valid":
+                    excluded_count += 1
+                    display_inv = inv_no or f"صف #{idx}"
+                    display_status = status if status else "غير محددة"
+                    self._log(
+                        "استبعاد فاتورة",
+                        f"[{label}] تم استبعاد الفاتورة ({display_inv}) | الحالة: ({display_status}) | "
+                        f"السبب: حالة الفاتورة ليست Valid (لن تُعد خطأ مطابقة)",
+                    )
+                    continue
+
+            tax_type = normalize_arabic_text(row.get(RAW_TAX_TYPE, "")) if has_tax_type else ""
+            rate_raw = row.get(RAW_TAX_RATE, None) if has_tax_rate else None
+            tax_rate = Decimal("-1") if _is_blank(rate_raw) else to_decimal(rate_raw)
+            is_exempt = vat_val == _ZERO and (
+                "معف" in tax_type
+                or "exempt" in tax_type
+                or tax_rate == _ZERO
+                or not has_tax_type
+            )
+
+            records.append({
+                COL_DATE: inv_date,
+                COL_INVOICE: inv_no,
+                COL_PARTY: party,
+                COL_TAX_ID: tax_id,
+                COL_EXEMPT_NET: net_val if is_exempt else _ZERO,
+                COL_TAXABLE_NET: _ZERO if is_exempt else net_val,
+                COL_NET: net_val,
+                COL_WHT_DISCOUNT: wht_val,
+                COL_INVOICE_DISCOUNT: inv_disc_val,
+                COL_EXTRA_DISCOUNT: extra_disc_val,
+                COL_TABLE_TAX: table_tax_val,
+                COL_OTHER_FEES: other_fees_val,
+                COL_VAT: vat_val,
+                COL_TOTAL: tot_val,
+                "_doc_type": doc_type,
+                "_status": status,
+                "_currency": currency,
+                "_items": [item_name] if item_name else [],
+                "_line_count": 1,
+                "_raw_signature": (
+                    inv_no, inv_date, party, tax_id, format_decimal(net_val),
+                    format_decimal(wht_val), format_decimal(inv_disc_val),
+                    format_decimal(extra_disc_val), format_decimal(table_tax_val),
+                    format_decimal(other_fees_val), format_decimal(vat_val),
+                    format_decimal(tot_val), item_name,
+                ),
+            })
+        return records, excluded_count
+
+    def _prepare_invoices(
+        self,
+        source: LoadedSource,
+        label: str,
+    ) -> tuple[list[dict], list[dict], int, int]:
+        raw_records, excluded_count = self._build_raw_records(source, label)
+
+        if not self.options.merge_exempt_and_taxable_lines:
+            seen: set[tuple] = set()
+            unique_list: list[dict] = []
+            dup_list: list[dict] = []
+            for rec in raw_records:
+                finalized = self._finalize_record(rec)
+                invoice = rec[COL_INVOICE]
+                if invoice and invoice in seen:
+                    dup_list.append(finalized)
+                else:
+                    if invoice:
+                        seen.add(invoice)
+                    unique_list.append(finalized)
+            return unique_list, dup_list, 0, excluded_count
+
+        grouped: dict[tuple, list[dict]] = defaultdict(list)
+        unkeyed: list[dict] = []
+        for rec in raw_records:
+            if not rec[COL_INVOICE]:
+                unkeyed.append(rec)
+                continue
+            group_key = (rec[COL_INVOICE], rec[COL_DATE], normalize_party_name(rec[COL_PARTY]))
+            grouped[group_key].append(rec)
+
+        unique_invoices: list[dict] = []
+        duplicate_invoices: list[dict] = []
+        merged_count = 0
+
+        for lines in grouped.values():
+            if len(lines) == 1:
+                unique_invoices.append(self._finalize_record(lines[0]))
+                continue
+
+            signatures = {ln["_raw_signature"] for ln in lines}
+            if len(signatures) == 1:
+                unique_invoices.append(self._finalize_record(lines[0]))
+                for dup_line in lines[1:]:
+                    duplicate_invoices.append(self._finalize_record(dup_line))
+                self._log("تحذير تكرار", f"[{label}] الفاتورة ({lines[0][COL_INVOICE]}) مكررة حرفياً {len(lines)} مرات.")
+                continue
+
+            merged = dict(lines[0])
+            for column in (
+                COL_EXEMPT_NET,
+                COL_TAXABLE_NET,
+                COL_NET,
+                COL_WHT_DISCOUNT,
+                COL_INVOICE_DISCOUNT,
+                COL_EXTRA_DISCOUNT,
+                COL_TABLE_TAX,
+                COL_OTHER_FEES,
+                COL_VAT,
+                COL_TOTAL,
+            ):
+                merged[column] = sum((ln[column] for ln in lines), _ZERO)
+            merged["_line_count"] = len(lines)
+            merged["_items"] = [item for ln in lines for item in ln["_items"]]
+            if not merged[COL_TAX_ID]:
+                merged[COL_TAX_ID] = next((ln[COL_TAX_ID] for ln in lines if ln[COL_TAX_ID]), "")
+            merged_count += 1
+            unique_invoices.append(self._finalize_record(merged))
+            self._log(
+                "دمج بنود فاتورة",
+                f"[{label}] تم دمج {len(lines)} بنود للفاتورة ({merged[COL_INVOICE]}) | "
+                f"معفي: {format_decimal(merged[COL_EXEMPT_NET])} | "
+                f"خاضع: {format_decimal(merged[COL_TAXABLE_NET])} | "
+                f"ضريبة: {format_decimal(merged[COL_VAT])} | "
+                f"إجمالي: {format_decimal(merged[COL_TOTAL])}",
+            )
+
+        for rec in unkeyed:
+            unique_invoices.append(self._finalize_record(rec))
+        return unique_invoices, duplicate_invoices, merged_count, excluded_count
+
+    @staticmethod
+    def _finalize_record(rec: dict) -> dict:
+        return {
+            COL_DATE: rec[COL_DATE],
+            COL_INVOICE: rec[COL_INVOICE],
+            COL_PARTY: rec[COL_PARTY],
+            COL_TAX_ID: rec[COL_TAX_ID],
+            COL_EXEMPT_NET: format_decimal(rec[COL_EXEMPT_NET]),
+            COL_TAXABLE_NET: format_decimal(rec[COL_TAXABLE_NET]),
+            COL_NET: format_decimal(rec[COL_NET]),
+            COL_WHT_DISCOUNT: format_decimal(rec[COL_WHT_DISCOUNT]),
+            COL_INVOICE_DISCOUNT: format_decimal(rec[COL_INVOICE_DISCOUNT]),
+            COL_EXTRA_DISCOUNT: format_decimal(rec[COL_EXTRA_DISCOUNT]),
+            COL_TABLE_TAX: format_decimal(rec[COL_TABLE_TAX]),
+            COL_OTHER_FEES: format_decimal(rec[COL_OTHER_FEES]),
+            COL_VAT: format_decimal(rec[COL_VAT]),
+            COL_TOTAL: format_decimal(rec[COL_TOTAL]),
+            "_doc_type": rec["_doc_type"],
+            "_status": rec["_status"],
+            "_currency": rec["_currency"],
+            "_items": rec["_items"],
+            "_line_count": rec["_line_count"],
+        }
+
+    def _resolve_columns(self, src_1: LoadedSource, src_2: LoadedSource) -> tuple[list[str], list[str], list[str]]:
+        selected = [c for c in COMPARABLE_COLUMNS if c in self.options.selected_columns]
+        ignored = [c for c in COMPARABLE_COLUMNS if c not in self.options.selected_columns]
+        if not selected:
+            raise ComparisonError("لم يتم تحديد أي عمود للمقارنة. اختر عموداً واحداً على الأقل.")
+
+        all_present_1 = set(src_1.frame.columns)
+        all_present_2 = set(src_2.frame.columns)
+        columns: list[str] = []
+        missing: list[str] = []
+        for c in selected:
+            if c in all_present_1 and c in all_present_2:
+                columns.append(c)
+            elif c in EXTRA_FINANCIAL_COLUMNS and (c in all_present_1 or c in all_present_2):
+                columns.append(c)
+            else:
+                missing.append(c)
+
+        if not columns:
+            raise ComparisonError(
+                "الأعمدة التي حددتها غير موجودة في الملفين معاً.\n\n"
+                f"الأعمدة المحددة: {', '.join(selected)}\n\n"
+                f"أعمدة الملف الأول: {', '.join(src_1.raw_columns)}\n"
+                f"أعمدة الملف الثاني: {', '.join(src_2.raw_columns)}"
+            )
+        return columns, ignored, missing
+
+    def compare(
+        self,
+        path_1: Path,
+        path_2: Path,
+        label_1: str,
+        label_2: str,
+        tx_type_1: str = "",
+        tx_type_2: str = "",
+        company_name: str = "شركة غير محددة",
+        period: str = "",
+    ) -> ComparisonResult:
+        self.logs.clear()
+        tx_desc = f" | النوع: [{tx_type_1 or 'غير محدد'} ↔ {tx_type_2 or 'غير محدد'}]"
+        self._log("بدء العملية", f"بدء مقارنة [{label_1}] مع [{label_2}]{tx_desc}")
+
+        self.progress("جاري قراءة الملف الأول وتحليل هيكله...")
+        src_1 = load_invoice_file(path_1, label_1, tx_type_1)
+        self._log_source("1", path_1, src_1)
+
+        self.progress("جاري قراءة الملف الثاني وتحليل هيكله...")
+        src_2 = load_invoice_file(path_2, label_2, tx_type_2)
+        self._log_source("2", path_2, src_2)
+
+        columns, ignored, missing = self._resolve_columns(src_1, src_2)
+        self._log("الأعمدة المقارَنة", ", ".join(columns))
+        if ignored:
+            self._log("الأعمدة المتجاهلة", ", ".join(ignored))
+        if missing:
+            self._log("تحذير أعمدة ناقصة", f"أعمدة محددة لكنها غير موجودة في الملفين وتم تجاهلها: {', '.join(missing)}")
+
+        has_breakdown = any(
+            col in src.frame.columns for src in (src_1, src_2) for col in (RAW_TAX_TYPE, RAW_TAX_RATE)
+        )
+        display_columns = list(columns)
+        if has_breakdown and COL_NET in display_columns:
+            net_idx = display_columns.index(COL_NET)
+            display_columns[net_idx:net_idx] = [COL_EXEMPT_NET, COL_TAXABLE_NET]
+
+        self.progress("جاري تجميع البنود المعفاة والخاضعة وتنظيف الفواتير...")
+        rows_1, duplicates_1, merged_1, excluded_1 = self._prepare_invoices(src_1, label_1)
+        rows_2, duplicates_2, merged_2, excluded_2 = self._prepare_invoices(src_2, label_2)
+
+        candidate_dates = [r.get(COL_DATE, "") for r in (*rows_1, *rows_2) if r.get(COL_DATE)]
+        resolved_period = normalize_period(period, candidate_dates)
+
+        result = ComparisonResult(
+            label_1=label_1,
+            label_2=label_2,
+            columns=display_columns,
+            report_rows=[],
+            row_styles=[],
+            matched_rows=[],
+            logs=self.logs,
+            compared_columns=columns,
+            ignored_columns=ignored + missing,
+            total_rows_1=src_1.raw_row_count,
+            total_rows_2=src_2.raw_row_count,
+            excluded_1=excluded_1,
+            excluded_2=excluded_2,
+            merged_invoices_1=merged_1,
+            merged_invoices_2=merged_2,
+            duplicates_1=len(duplicates_1),
+            duplicates_2=len(duplicates_2),
+            unique_1=len(rows_1),
+            unique_2=len(rows_2),
+            detected_period=resolved_period,
+        )
+
+        self._log_status_and_currency(label_1, rows_1, is_einv=self._is_einvoice_source(src_1))
+        self._log_status_and_currency(label_2, rows_2, is_einv=self._is_einvoice_source(src_2))
+
+        compare_order = sorted(columns, key=lambda c: 0 if c in STRICT_COLUMNS else 1)
+        invoice_col = COL_INVOICE if COL_INVOICE in columns else None
+        block_col = next((c for c in BLOCK_COLUMN_PRIORITY if c in columns), None)
+
+        # --- Stage 1: exact matches ---
+        self.progress("جاري البحث عن الفواتير المتطابقة تماماً...")
+        index_2: dict[tuple, deque] = defaultdict(deque)
+        for j, row in enumerate(rows_2):
+            index_2[_row_key(row, columns)].append(j)
+
+        used_2: set[int] = set()
+        matched: list[tuple[int, dict]] = []
+        unmatched_1: list[int] = []
+        for i, row in enumerate(rows_1):
+            bucket = index_2.get(_row_key(row, columns))
+            if bucket:
+                j_match = bucket.popleft()
+                used_2.add(j_match)
+                matched.append((i, self._merge_display_amounts(row, rows_2[j_match])))
+            else:
+                unmatched_1.append(i)
+
+        # --- Stage 1b: tolerant matches ---
+        fuzzy_enabled = self.options.ignore_small_cent_differences or self.options.ignore_minor_text_typos
+        if fuzzy_enabled and unmatched_1:
+            self.progress("جاري تطبيق قواعد التسامح الذكي (القروش والإملاء وتشابه الأسماء)...")
+
+            def block_key(row: dict) -> Optional[str]:
+                if block_col and row.get(block_col):
+                    return normalize_arabic_text(row[block_col])
+                return None
+
+            blocks: dict[Optional[str], list[int]] = defaultdict(list)
+            for j, row in enumerate(rows_2):
+                if j not in used_2:
+                    blocks[block_key(row)].append(j)
+
+            still_unmatched: list[int] = []
+            for i in unmatched_1:
+                row_1 = rows_1[i]
+                for j in blocks.get(block_key(row_1), ()):
+                    if j in used_2:
+                        continue
+                    row_2 = rows_2[j]
+                    if all(self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, "")) for c in compare_order):
+                        used_2.add(j)
+                        matched.append((i, self._merge_display_amounts(row_1, row_2)))
+                        break
+                else:
+                    still_unmatched.append(i)
+            unmatched_1 = still_unmatched
+
+        matched.sort(key=lambda item: item[0])
+        result.matched_rows = [row for _, row in matched]
+
+        # --- Stage 2: analyse different / missing invoices ---
+        self.progress("جاري تحليل الفواتير المختلفة والناقصة...")
+        remaining_2 = [j for j in range(len(rows_2)) if j not in used_2]
+        typos_on = self.options.ignore_minor_text_typos
+
+        def index_key(column: str, value: str) -> tuple[str, str]:
+            if column == COL_PARTY:
+                return column, normalize_party_name(value)
+            return column, (normalize_arabic_text(value) if typos_on else value)
+
+        value_index: dict[tuple, list[int]] = defaultdict(list)
+        for j in remaining_2:
+            for column in columns:
+                value = rows_2[j].get(column, "")
+                if value and value != "0":
+                    value_index[index_key(column, value)].append(j)
+
+        min_score = min(MIN_PAIR_SCORE, float(len(columns)))
+        pairs: list[tuple] = []
+        paired_2: set[int] = set()
+        late_matched: list[dict] = []
+
+        for i in unmatched_1:
+            row_1 = rows_1[i]
+            candidates: set[int] = set()
+            for column in columns:
+                value = row_1.get(column, "")
+                if value and value != "0":
+                    candidates.update(value_index.get(index_key(column, value), ()))
+
+            best_j, best_score = None, 0.0
+            for j in sorted(candidates):
+                if j in paired_2:
+                    continue
+                row_2 = rows_2[j]
+                score = float(sum(
+                    1 for c in columns
+                    if row_1.get(c, "") != "" and self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, ""))
+                ))
+                if invoice_col and row_1.get(invoice_col, "") != "" and row_1.get(invoice_col, "") == row_2.get(invoice_col, ""):
+                    score += 2.0
+                if score > best_score:
+                    best_score, best_j = score, j
+
+            if best_j is not None and best_score >= min_score:
+                paired_2.add(best_j)
+                row_2 = rows_2[best_j]
+                diff_columns = [c for c in columns if not self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, ""))]
+                if not diff_columns:
+                    late_matched.append(self._merge_display_amounts(row_1, row_2))
+                    continue
+
+                details = []
+                numeric_diff_sum = _ZERO
+                for column in diff_columns:
+                    result.error_counter[column] += 1
+                    val_1 = row_1.get(column, "")
+                    val_2 = row_2.get(column, "")
+                    if column == COL_PARTY:
+                        sim_pct = party_similarity_percent(val_1, val_2)
+                        text = (
+                            f"{column}: [{label_1}: «{val_1 or 'فارغ'}» ≠ {label_2}: «{val_2 or 'فارغ'}»] "
+                            f"(نسبة التشابه: {sim_pct}% < {self.options.party_similarity_threshold * 100:.0f}%)"
+                        )
+                    else:
+                        text = f"{column}: ({val_1} ≠ {val_2})"
+                        if column not in STRICT_COLUMNS:
+                            n1, n2 = parse_decimal(val_1), parse_decimal(val_2)
+                            if n1 is not None and n2 is not None:
+                                diff = n1 - n2
+                                numeric_diff_sum += abs(diff)
+                                if column == COL_VAT:
+                                    result.vat_difference += diff
+                                elif column == COL_TOTAL:
+                                    result.total_difference += diff
+                                text += f" [فرق: {diff:+,.2f}]"
+                    details.append(text)
+
+                extra_notes = self._build_context_notes(row_1, row_2)
+                note_text = f"اختلاف في: {' | '.join(details)}"
+                if extra_notes:
+                    note_text += f" ({' ؛ '.join(extra_notes)})"
+                pairs.append(("paired", row_1, row_2, note_text, diff_columns, float(numeric_diff_sum)))
+            else:
+                extra_notes = self._build_context_notes(row_1, None)
+                note_text = f"موجودة في [{label_1}] فقط — لا يوجد ما يماثلها في [{label_2}]"
+                if extra_notes:
+                    note_text += f" ({' ؛ '.join(extra_notes)})"
+                tot_val = float(to_decimal(row_1.get(COL_TOTAL, 0)))
+                pairs.append(("only_1", row_1, None, note_text, [], tot_val))
+
+        result.matched_rows.extend(late_matched)
+
+        for j in remaining_2:
+            if j not in paired_2:
+                row_2 = rows_2[j]
+                extra_notes = self._build_context_notes(None, row_2)
+                note_text = f"موجودة في [{label_2}] فقط — لا يوجد ما يماثلها في [{label_1}]"
+                if extra_notes:
+                    note_text += f" ({' ؛ '.join(extra_notes)})"
+                tot_val = float(to_decimal(row_2.get(COL_TOTAL, 0)))
+                pairs.append(("only_2", None, row_2, note_text, [], tot_val))
+
+        # --- Build report rows & structured difference items ---
+        self.progress("جاري تجهيز صفوف التقرير...")
+        group_id = 0
+        for kind, row_1, row_2, note, diff_columns, diff_val in pairs:
+            group_id += 1
+            if kind == "paired":
+                result.modified_count += 1
+                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note})
+                result.row_styles.append(RowStyle("pair", group_id, frozenset(diff_columns)))
+                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: "⬆️ مقارنة بالصف أعلاه"})
+                result.row_styles.append(RowStyle("pair", group_id, frozenset(diff_columns)))
+                diff_type = "اختلاف بيانات/مبالغ (" + "، ".join(diff_columns) + ")"
+                result.difference_items.append(self._make_diff_item(
+                    resolved_period, company_name, tx_type_1 or tx_type_2,
+                    row_1, diff_type, diff_val, f"{label_1} ↔ {label_2}", note,
+                ))
+            elif kind == "only_1":
+                result.only_1_count += 1
+                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note})
+                result.row_styles.append(RowStyle("single", group_id))
+                result.difference_items.append(self._make_diff_item(
+                    resolved_period, company_name, tx_type_1,
+                    row_1, f"موجودة في [{label_1}] فقط", diff_val, label_1, note,
+                ))
+            else:
+                result.only_2_count += 1
+                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: note})
+                result.row_styles.append(RowStyle("single", group_id))
+                result.difference_items.append(self._make_diff_item(
+                    resolved_period, company_name, tx_type_2,
+                    row_2, f"موجودة في [{label_2}] فقط", diff_val, label_2, note,
+                ))
+
+        for label, tx_lbl, dup_rows in ((label_1, tx_type_1, duplicates_1), (label_2, tx_type_2, duplicates_2)):
+            for row in dup_rows:
+                group_id += 1
+                note_dup = f"⚠️ فاتورة مكررة داخل [{label}]"
+                result.report_rows.append({
+                    **row,
+                    REPORT_SOURCE_COL: label,
+                    REPORT_NOTE_COL: note_dup,
+                })
+                result.row_styles.append(RowStyle("dup", group_id))
+                result.difference_items.append(self._make_diff_item(
+                    resolved_period, company_name, tx_lbl,
+                    row, "فاتورة مكررة", float(to_decimal(row.get(COL_TOTAL, 0))), label, note_dup,
+                ))
+
+        self._log(
+            "ملخص النتائج",
+            f"متطابقة: {result.matched_count} | مختلفة: {result.modified_count} | "
+            f"ناقصة: {result.missing_count} | مكررة: {result.duplicates_count} | "
+            f"مستبعدة: {excluded_1 + excluded_2} | مدمجة (معفي/خاضع): {merged_1 + merged_2}",
+        )
+        return result
+
+    @staticmethod
+    def _make_diff_item(
+        period: str,
+        company_name: str,
+        tx_type: str,
+        row: dict,
+        diff_type: str,
+        diff_value: float,
+        source: str,
+        note: str,
+    ) -> DifferenceItem:
+        inv_no = str(row.get(COL_INVOICE, ""))
+        inv_date = str(row.get(COL_DATE, ""))
+        party = str(row.get(COL_PARTY, ""))
+        tax_id = str(row.get(COL_TAX_ID, ""))
+        sig_src = f"{period}|{company_name}|{inv_no}|{inv_date}|{party}|{diff_type}|{note}"
+        sig = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:16]
+        return DifferenceItem(
+            period=period,
+            company_name=company_name,
+            transaction_type=tx_type,
+            invoice_no=inv_no,
+            invoice_date=inv_date,
+            party_name=party,
+            tax_id=tax_id,
+            diff_type=diff_type,
+            diff_value=round(diff_value, 2),
+            source=source,
+            note=note,
+            signature=sig,
+        )
+
+    def _log_source(self, number: str, path: Path, src: LoadedSource) -> None:
+        tx_info = f" | نوع المعاملة: {src.transaction_type}" if src.transaction_type else ""
+        self._log(
+            f"قراءة ملف {number}",
+            f"الملف: {path.name}{tx_info} | الشيتات: {', '.join(src.sheets_read)} | "
+            f"الهيكل: {src.schema_detected} | الصفوف: {src.raw_row_count}",
+        )
+        self._log(
+            f"ربط أعمدة {number}",
+            ", ".join(f"{k} -> {v}" for k, v in src.mapped_columns.items()) or "لا يوجد",
+        )
+        if src.unknown_columns:
+            self._log(f"أعمدة غير معروفة {number}", ", ".join(src.unknown_columns))
+
+    def _log_status_and_currency(self, label: str, rows: list[dict], *, is_einv: bool = False) -> None:
+        if not is_einv:
+            invalid_docs = [
+                r[COL_INVOICE] for r in rows
+                if r["_status"] and normalize_arabic_text(r["_status"]) not in VALID_STATUSES
+            ]
+            if invalid_docs:
+                self._log(
+                    "تنبيه حالة مستند",
+                    f"[{label}] توجد {len(invalid_docs)} فاتورة بحالة غير معتمدة/ملغاة: {', '.join(invalid_docs[:15])}",
+                )
+        foreign_docs = [r[COL_INVOICE] for r in rows if r["_currency"] and r["_currency"].upper() != "EGP"]
+        if foreign_docs:
+            self._log(
+                "تنبيه عملة أجنبية",
+                f"[{label}] توجد {len(foreign_docs)} فاتورة بعملة غير EGP: {', '.join(foreign_docs[:15])}",
+            )
+
+    @staticmethod
+    def _merge_display_amounts(row_1: dict, row_2: dict) -> dict:
+        out = dict(row_1)
+        if to_decimal(row_1.get(COL_EXEMPT_NET, 0)) == _ZERO and to_decimal(row_1.get(COL_TAXABLE_NET, 0)) == _ZERO:
+            out[COL_EXEMPT_NET] = row_2.get(COL_EXEMPT_NET, "0")
+            out[COL_TAXABLE_NET] = row_2.get(COL_TAXABLE_NET, "0")
+        return out
+
+    @staticmethod
+    def _build_context_notes(row_1: Optional[dict], row_2: Optional[dict]) -> list[str]:
+        notes: list[str] = []
+        for row in (row_1, row_2):
+            if not row:
+                continue
+            if row.get("_line_count", 1) > 1:
+                notes.append(
+                    f"مُجمّعة من {row['_line_count']} بنود "
+                    f"(معفي: {row[COL_EXEMPT_NET]} / خاضع: {row[COL_TAXABLE_NET]})"
+                )
+            status = row.get("_status", "")
+            if status and status.strip().lower() != "valid" and normalize_arabic_text(status) not in VALID_STATUSES:
+                notes.append(f"حالة الفاتورة الإلكترونية: {status}")
+            currency = row.get("_currency", "")
+            if currency and currency.upper() != "EGP":
+                notes.append(f"العملة: {currency}")
+        if row_1 and row_2 and row_1.get("_items") and row_2.get("_items"):
+            confidence = _item_similarity_score(" ".join(row_1["_items"]), " ".join(row_2["_items"]))
+            if confidence > 0:
+                notes.append(f"نسبة ثقة تطابق الصنف: {confidence}%")
+        return notes
+
+
+# =============================================================================
+# 5) Persistent review store, Master Sheet & Multi-Month aggregation
+# =============================================================================
+
+HISTORY_FILENAME = "invoice_matcher_history.json"
+REVIEWS_FILENAME = "invoice_matcher_reviews.json"
+HISTORY_MAX_ENTRIES = 500
+HISTORY_VISIBLE_ENTRIES = 100
+REVIEWS_MAX_ENTRIES = 1000
+
+
+def _storage_candidates(filename: str) -> list[Path]:
+    return [app_data_dir() / filename]
+
+
+def load_history() -> list[dict]:
+    for path in _storage_candidates(HISTORY_FILENAME):
+        try:
+            if not path.exists():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, list):
+            return [
+                entry for entry in data
+                if isinstance(entry, dict) and "file_1" in entry and "file_2" in entry
+            ]
+    return []
+
+
+def save_history(entries: list[dict]) -> bool:
+    payload = json.dumps(entries[-HISTORY_MAX_ENTRIES:], ensure_ascii=False, indent=2)
+    for path in _storage_candidates(HISTORY_FILENAME):
+        try:
+            temp_path = path.with_suffix(".tmp")
+            temp_path.write_text(payload, encoding="utf-8")
+            os.replace(temp_path, path)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+HISTORY_DETAIL_KEYS = (
+    "file_1_path", "file_2_path", "file_1_type", "file_2_type",
+    "report_path", "company_name", "period", "summary",
+)
+
+FILE_STATE_AVAILABLE = "available"
+FILE_STATE_MISSING = "missing"
+FILE_STATE_UNRECORDED = "unrecorded"
+
+
+def add_history_entry(file_1: str, file_2: str, **details: object) -> None:
+    """Append a history entry.
+
+    `file_1` / `file_2` keep their original meaning (file names), so old history files stay valid.
+    Optional details (full paths, source types, report path, ...) are stored only when provided.
+    """
+    entries = load_history()
+    entry: dict = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "file_1": file_1,
+        "file_2": file_2,
+    }
+    for key in HISTORY_DETAIL_KEYS:
+        value = details.get(key)
+        if value not in (None, ""):
+            entry[key] = str(value)
+    entries.append(entry)
+    save_history(entries)
+
+
+def classify_file_state(path_text: str) -> str:
+    """Return whether a stored path is available, missing, or was never recorded."""
+    if not path_text:
+        return FILE_STATE_UNRECORDED
+    try:
+        return FILE_STATE_AVAILABLE if Path(path_text).exists() else FILE_STATE_MISSING
+    except (OSError, ValueError):
+        return FILE_STATE_MISSING
+
+
+def _parse_history_timestamp(text: object) -> Optional[datetime]:
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(str(text), pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def find_review_for_entry(entry: dict, reviews: list[dict]) -> Optional[dict]:
+    """Find the saved review that belongs to a history entry (used for entries saved by older versions)."""
+    candidates = [
+        review for review in reviews
+        if review.get("file_1_name") == entry.get("file_1") and review.get("file_2_name") == entry.get("file_2")
+    ]
+    if not candidates:
+        return None
+    target = _parse_history_timestamp(entry.get("timestamp"))
+    if target is None:
+        return candidates[-1]
+
+    def distance(review: dict) -> float:
+        stamp = _parse_history_timestamp(review.get("timestamp"))
+        return abs((stamp - target).total_seconds()) if stamp else float("inf")
+
+    return min(candidates, key=distance)
+
+
+def _guess_sibling_file(report_path_text: str, file_name: str) -> str:
+    """Older entries stored only file names; reports are saved next to the first file by default."""
+    if not report_path_text or not file_name:
+        return ""
+    try:
+        candidate = Path(report_path_text).parent / file_name
+        return str(candidate) if candidate.is_file() else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def describe_history_entry(entry: dict, reviews: Optional[list[dict]] = None) -> dict:
+    """Turn a raw history entry into a display model (never raises for missing / moved files)."""
+    reviews = reviews or []
+    report_path = str(entry.get("report_path", "") or "")
+    company = str(entry.get("company_name", "") or "")
+    period = str(entry.get("period", "") or "")
+    summary = str(entry.get("summary", "") or "")
+
+    if not (report_path and company and summary):
+        review = find_review_for_entry(entry, reviews)
+        if review:
+            report_path = report_path or str(review.get("report_path", "") or "")
+            company = company or str(review.get("company_name", "") or "")
+            period = period or str(review.get("period", "") or "")
+            summary = summary or str(review.get("notes_summary", "") or "")
+
+    files: list[dict] = []
+    for slot in (1, 2):
+        name = str(entry.get(f"file_{slot}", "") or "")
+        if not name:
+            continue
+        path_text = str(entry.get(f"file_{slot}_path", "") or "")
+        guessed = False
+        if not path_text:
+            path_text = _guess_sibling_file(report_path, name)
+            guessed = bool(path_text)
+        kind = str(entry.get(f"file_{slot}_type", "") or "")
+        if kind not in SOURCE_TYPES:
+            kind = ""
+        files.append({
+            "kind": kind,
+            "label": kind or ("الملف الأول" if slot == 1 else "الملف الثاني"),
+            "name": name,
+            "path": path_text,
+            "state": classify_file_state(path_text),
+            "guessed": guessed,
+        })
+
+    kinds = [item["kind"] for item in files]
+    if len(files) == 2 and all(kinds):
+        title = f"{files[0]['kind']}  ↔  {files[1]['kind']}"
+    else:
+        title = "  ↔  ".join(shorten_filename(item["name"], 22) for item in files) or "مقارنة"
+
+    return {
+        "timestamp": str(entry.get("timestamp", "") or ""),
+        "title": title,
+        "subtitle": "  •  ".join(part for part in (company, period) if part),
+        "summary": summary,
+        "report": {
+            "label": "تقرير المقارنة (Excel Report)",
+            "name": Path(report_path).name if report_path else "",
+            "path": report_path,
+            "state": classify_file_state(report_path),
+        },
+        "files": files,
+    }
+
+
+def load_saved_reviews() -> list[dict]:
+    for path in _storage_candidates(REVIEWS_FILENAME):
+        try:
+            if not path.exists():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [r for r in data if isinstance(r, dict) and "review_id" in r]
+        except (OSError, ValueError):
+            continue
+    return []
+
+
+def save_reviews(records: list[dict]) -> bool:
+    payload = json.dumps(records[-REVIEWS_MAX_ENTRIES:], ensure_ascii=False, indent=2)
+    for path in _storage_candidates(REVIEWS_FILENAME):
+        try:
+            temp_path = path.with_suffix(".tmp")
+            temp_path.write_text(payload, encoding="utf-8")
+            os.replace(temp_path, path)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def build_review_record(
+    result: ComparisonResult,
+    company_name: str,
+    transaction_type: str,
+    period: str,
+    file_1_name: str,
+    file_2_name: str,
+    report_path: Optional[Path] = None,
+) -> dict:
+    clean_company = (company_name or "").strip() or "شركة غير محددة"
+    clean_period = normalize_period(period, [result.detected_period])
+    notes_parts = []
+    if result.modified_count:
+        notes_parts.append(f"اختلافات: {result.modified_count}")
+    if result.missing_count:
+        notes_parts.append(f"ناقصة: {result.missing_count} ({result.only_1_count}/{result.only_2_count})")
+    if result.duplicates_count:
+        notes_parts.append(f"مكررة: {result.duplicates_count}")
+    if result.excluded_1 + result.excluded_2:
+        notes_parts.append(f"مستبعدة غير Valid: {result.excluded_1 + result.excluded_2}")
+    if result.error_counter:
+        top_cols = "، ".join(f"{col} ({cnt})" for col, cnt in result.error_counter.most_common(4))
+        notes_parts.append(f"أعمدة الاختلاف: {top_cols}")
+    summary_note = " | ".join(notes_parts) if notes_parts else "مطابقة كاملة بدون ملاحظات"
+
+    run_fingerprint = hashlib.sha256(
+        f"{clean_company}|{transaction_type}|{clean_period}|{file_1_name}|{file_2_name}|"
+        f"{result.matched_count}|{result.modified_count}|{result.missing_count}|{result.duplicates_count}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    return {
+        "review_id": f"REV-{datetime.now().strftime('%Y%m%d%H%M%S')}-{run_fingerprint[:6]}",
+        "fingerprint": run_fingerprint,
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "company_name": clean_company,
+        "transaction_type": transaction_type,
+        "period": clean_period,
+        "file_1_name": file_1_name,
+        "file_2_name": file_2_name,
+        "reviewed_invoices_count": result.reviewed_invoices_count,
+        "matched_count": result.matched_count,
+        "differences_count": result.differences_total_count,
+        "modified_count": result.modified_count,
+        "missing_count": result.missing_count,
+        "duplicates_count": result.duplicates_count,
+        "notes_summary": summary_note,
+        "vat_difference": float(result.vat_difference),
+        "total_difference": float(result.total_difference),
+        "report_path": str(report_path) if report_path else "",
+        "difference_items": [asdict(item) for item in result.difference_items],
+        "logs": [asdict(entry) for entry in result.logs],
+    }
+
+
+def persist_review_record(record: dict) -> list[dict]:
+    """Save a review record without duplicating an identical run while allowing multiple files per month."""
+    records = load_saved_reviews()
+    fp = record.get("fingerprint")
+    if fp and any(existing.get("fingerprint") == fp for existing in records):
+        for idx, existing in enumerate(records):
+            if existing.get("fingerprint") == fp:
+                records[idx] = {**existing, "report_path": record.get("report_path") or existing.get("report_path", "")}
+                break
+        save_reviews(records)
+        return records
+
+    records.append(record)
+    save_reviews(records)
+    return records
+
+
+def build_master_sheet_rows(records: list[dict]) -> list[dict]:
+    """Build rows for the Master Sheet from saved review records without re-running comparisons."""
+    rows: list[dict] = []
+    for rec in records:
+        rows.append({
+            "اسم الشركة": rec.get("company_name", ""),
+            "نوع الملف": rec.get("transaction_type", ""),
+            "الشهر والسنة": rec.get("period", ""),
+            "ملفات المراجعة": f"{rec.get('file_1_name', '')} ↔ {rec.get('file_2_name', '')}",
+            "عدد الفواتير التي تمت مراجعتها": int(rec.get("reviewed_invoices_count", 0)),
+            "عدد الفواتير المتطابقة": int(rec.get("matched_count", 0)),
+            "عدد الفواتير التي بها اختلافات": int(rec.get("differences_count", 0)),
+            "ملخص الملاحظات والاختلافات": rec.get("notes_summary", ""),
+            "تاريخ المراجعة": rec.get("timestamp", ""),
+        })
+    return rows
+
+
+def build_multimonth_difference_rows(
+    records: list[dict],
+    company_name: str,
+    selected_periods: list[str],
+) -> list[dict]:
+    """Aggregate differences across 1+ selected months for a company from saved review records."""
+    period_set = set(selected_periods)
+    target_company_norm = normalize_arabic_text(company_name)
+
+    grouped_diffs: dict[str, dict] = {}
+    for rec in records:
+        rec_company_norm = normalize_arabic_text(rec.get("company_name", ""))
+        if target_company_norm and rec_company_norm != target_company_norm:
+            continue
+        rec_period = str(rec.get("period", ""))
+        if period_set and rec_period not in period_set:
+            continue
+
+        for raw_item in rec.get("difference_items", []):
+            if not isinstance(raw_item, dict):
+                continue
+            item_period = str(raw_item.get("period") or rec_period)
+            if period_set and item_period not in period_set:
+                continue
+
+            inv_no = str(raw_item.get("invoice_no", ""))
+            inv_date = str(raw_item.get("invoice_date", ""))
+            party = str(raw_item.get("party_name", ""))
+            tax_id = str(raw_item.get("tax_id", ""))
+            diff_type = str(raw_item.get("diff_type", ""))
+            note = str(raw_item.get("note", ""))
+            tx_type = str(raw_item.get("transaction_type") or rec.get("transaction_type", ""))
+            diff_val = float(raw_item.get("diff_value", 0.0) or 0.0)
+
+            group_key = hashlib.sha256(
+                f"{item_period}|{inv_no}|{inv_date}|{normalize_party_name(party)}|{diff_type}|{note}".encode("utf-8")
+            ).hexdigest()
+
+            if group_key not in grouped_diffs:
+                grouped_diffs[group_key] = {
+                    "الشهر": item_period,
+                    "اسم الشركة": rec.get("company_name", company_name),
+                    "نوع الملف": tx_type,
+                    "رقم الفاتورة": inv_no,
+                    "تاريخ الفاتورة": inv_date,
+                    "اسم العميل / المورد": party,
+                    "رقم التسجيل": tax_id,
+                    "نوع الاختلاف": diff_type,
+                    "قيمة الفرق": round(diff_val, 2),
+                    "الملاحظات": note,
+                    "عدد مرات التكرار": 1,
+                }
+            else:
+                existing = grouped_diffs[group_key]
+                existing["عدد مرات التكرار"] += 1
+                if abs(diff_val) > abs(float(existing["قيمة الفرق"])):
+                    existing["قيمة الفرق"] = round(diff_val, 2)
+
+    rows = list(grouped_diffs.values())
+    rows.sort(key=lambda r: (r.get("الشهر", ""), r.get("رقم الفاتورة", ""), r.get("نوع الاختلاف", "")))
+    return rows
+
+
+# =============================================================================
+# 6) Excel report builder (including LOG, Master Sheet & Multi-Month reports)
+# =============================================================================
+
+_THIN = Side(style="thin", color="BFBFBF")
+_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_CENTER = Alignment(horizontal="center", vertical="center")
+_FONT_NORMAL = Font(color="000000")
+_FONT_BOLD = Font(bold=True, color="000000")
+_MONEY_FORMAT = "#,##0.00"
+_SIGNED_MONEY_FORMAT = "+#,##0.00;-#,##0.00;0.00"
+
+
+@lru_cache(maxsize=64)
+def _fill(hex_color: str) -> PatternFill:
+    return PatternFill(start_color=hex_color, end_color=hex_color, fill_type="solid")
+
+
+def _set_cell(cell, value, *, is_amount: bool = False) -> None:
+    if is_amount:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cell.value = float(value)
+            cell.number_format = _MONEY_FORMAT
+            return
+        if isinstance(value, str):
+            number = parse_decimal(value)
+            if number is not None:
+                cell.value = float(number)
+                cell.number_format = _MONEY_FORMAT
+                return
+    cell.value = value
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+
+
+def _style_header(ws, fill_hex: str, font: Font) -> None:
+    for cell in ws[1]:
+        cell.fill = _fill(fill_hex)
+        cell.font = font
+        cell.alignment = _CENTER
+        cell.border = _BORDER
+
+
+def _apply_widths(ws, widths: list[int], minimum: int = 12, maximum: int = 65) -> None:
+    for position, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(position)].width = max(minimum, min(maximum, width + 5))
+
+
+def _write_table(ws, headers: list[str], rows: list[dict], styler) -> None:
+    ws.append(headers)
+    widths = [len(str(h)) for h in headers]
+    for row_number, row in enumerate(rows, start=2):
+        for column_number, header in enumerate(headers, start=1):
+            value = row.get(header, "")
+            cell = ws.cell(row=row_number, column=column_number)
+            _set_cell(cell, value, is_amount=(header in AMOUNT_COLUMNS or header == "قيمة الفرق"))
+            cell.border = _BORDER
+            styler(row_number - 2, header, cell)
+            widths[column_number - 1] = max(widths[column_number - 1], len(str(value)))
+    _apply_widths(ws, widths)
+    ws.freeze_panes = "A2"
+    if rows:
+        ws.auto_filter.ref = ws.dimensions
+    ws.sheet_view.rightToLeft = True
+
+
+def _populate_log_sheet(ws, logs: list[LogEntry]) -> None:
+    ws.append(["التاريخ والوقت", "نوع العملية", "التفاصيل"])
+    for idx, entry in enumerate(logs, start=2):
+        c1 = ws.cell(row=idx, column=1, value=entry.timestamp)
+        c2 = ws.cell(row=idx, column=2, value=entry.category)
+        c3 = ws.cell(row=idx, column=3, value=entry.details)
+        for cell in (c1, c2, c3):
+            cell.border = _BORDER
+            cell.font = _FONT_NORMAL
+        c1.alignment = _CENTER
+        c2.font = _FONT_BOLD
+        if "خطأ" in entry.category:
+            c2.fill = _fill("FFC7CE")
+        elif "تحذير" in entry.category or "تنبيه" in entry.category or "غير معروفة" in entry.category:
+            c2.fill = _fill("FFEB9C")
+        elif "استبعاد" in entry.category:
+            c2.fill = _fill("FCE4D6")
+        elif "دمج" in entry.category:
+            c2.fill = _fill("D9E1F2")
+        elif "نجاح" in entry.category:
+            c2.fill = _fill("C6EFCE")
+    _style_header(ws, "333F4F", Font(color="FFFFFF", bold=True))
+    ws.column_dimensions["A"].width = 22
+    ws.column_dimensions["B"].width = 26
+    ws.column_dimensions["C"].width = 110
+    ws.freeze_panes = "A2"
+    ws.sheet_view.rightToLeft = True
+
+
+def build_report_workbook(result: ComparisonResult) -> Workbook:
+    workbook = Workbook()
+
+    # 1. Differences and duplicates sheet
+    details_ws = workbook.active
+    details_ws.title = SHEET_DETAILS
+    headers = result.columns + [REPORT_SOURCE_COL, REPORT_NOTE_COL]
+    pair_colors = ("D9E1F2", "FFFFFF")
+
+    def style_details(index: int, header: str, cell) -> None:
+        style = result.row_styles[index]
+        if header in style.diff_columns:
+            cell.fill, cell.font = _fill("FFFF00"), _FONT_BOLD
+            return
+        if style.kind == "dup":
+            cell.fill, cell.font = _fill("FCE4D6"), _FONT_BOLD
+        else:
+            cell.fill = _fill(pair_colors[(style.group_id - 1) % 2])
+            cell.font = _FONT_NORMAL
+
+    _write_table(details_ws, headers, result.report_rows, style_details)
+    _style_header(details_ws, "D9D9D9", Font(color="000000", bold=True))
+
+    # 2. Summary sheet
+    summary_ws = workbook.create_sheet(SHEET_SUMMARY)
+    l1, l2 = result.label_1, result.label_2
+    summary: list[tuple[str, object, str, str]] = [
+        ("طرفا المقارنة في هذا التقرير", f"{l1}  🆚  {l2}", "info", ""),
+        ("الشهر والسنة", result.detected_period, "info", ""),
+        ("الأعمدة التي تمت مقارنتها", " ، ".join(result.compared_columns), "info", ""),
+    ]
+    if result.ignored_columns:
+        summary.append(("الأعمدة المتجاهلة", " ، ".join(result.ignored_columns), "info", ""))
+    summary += [
+        (f"إجمالي السطور الخام في [{l1}]", result.total_rows_1, "", ""),
+        (f"إجمالي السطور الخام في [{l2}]", result.total_rows_2, "", ""),
+        (f"فواتير مستبعدة (غير Valid) في [{l1}]", result.excluded_1, "info", ""),
+        (f"فواتير مستبعدة (غير Valid) في [{l2}]", result.excluded_2, "info", ""),
+        (f"فواتير تم دمج بنودها (معفي + خاضع) في [{l1}]", result.merged_invoices_1, "info", ""),
+        (f"فواتير تم دمج بنودها (معفي + خاضع) في [{l2}]", result.merged_invoices_2, "info", ""),
+        (f"عدد الفواتير المكررة حرفياً داخل [{l1}]", result.duplicates_1, "warn", ""),
+        (f"عدد الفواتير المكررة حرفياً داخل [{l2}]", result.duplicates_2, "warn", ""),
+        (f"صافي الفواتير الفريدة في [{l1}]", result.unique_1, "", ""),
+        (f"صافي الفواتير الفريدة في [{l2}]", result.unique_2, "", ""),
+        ("✅ الفواتير الصحيحة والمتطابقة تماماً في الملفين", result.matched_count, "ok", ""),
+        ("⚠️ الفواتير المتقارنة وبها اختلافات في البيانات", result.modified_count, "warn", ""),
+        (f"❌ فواتير موجودة في [{l1}] فقط", result.only_1_count, "bad", ""),
+        (f"❌ فواتير موجودة في [{l2}] فقط", result.only_2_count, "bad", ""),
+    ]
+    if COL_VAT in result.compared_columns:
+        summary.append((f"💰 صافي فروقات الضريبة ({l1} - {l2})", float(result.vat_difference), "money", _SIGNED_MONEY_FORMAT))
+    if COL_TOTAL in result.compared_columns:
+        summary.append((f"💰 صافي فروقات الإجمالي ({l1} - {l2})", float(result.total_difference), "money", _SIGNED_MONEY_FORMAT))
+
+    if result.error_counter:
+        summary.append(("--- تحليل تفصيلي لأنواع الأخطاء المكتشفة ---", "---", "sep", ""))
+        for column, count in result.error_counter.most_common():
+            summary.append((f"🔍 فواتير بها خطأ/اختلاف في عمود [{column}]", count, "detail", ""))
+
+    fills = {
+        "info": "E9EDF4", "sep": "EDEDED", "ok": "C6EFCE", "warn": "FFEB9C",
+        "bad": "FFC7CE", "money": "D9E1F2", "detail": "FFF2CC",
+    }
+    summary_ws.append(["البند الإحصائي والمالي", "القيمة / العدد"])
+    for row_number, (label, value, kind, number_format) in enumerate(summary, start=2):
+        label_cell = summary_ws.cell(row=row_number, column=1, value=label)
+        value_cell = summary_ws.cell(row=row_number, column=2, value=value)
+        for cell in (label_cell, value_cell):
+            cell.border = _BORDER
+            cell.font = Font(bold=True, size=11)
+        value_cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        if number_format:
+            value_cell.number_format = number_format
+        if kind in fills:
+            value_cell.fill = _fill(fills[kind])
+        if kind == "sep":
+            label_cell.fill = _fill(fills[kind])
+    _style_header(summary_ws, "2F5597", Font(color="FFFFFF", bold=True, size=12))
+    summary_ws.column_dimensions["A"].width = 62
+    summary_ws.column_dimensions["B"].width = 48
+    summary_ws.sheet_view.rightToLeft = True
+
+    # 3. Matched invoices sheet
+    matched_ws = workbook.create_sheet(SHEET_MATCHED)
+    _write_table(matched_ws, result.columns, result.matched_rows, lambda _i, _h, c: setattr(c, "font", _FONT_NORMAL))
+    _style_header(matched_ws, "217346", Font(color="FFFFFF", bold=True))
+
+    # 4. LOG sheet
+    _populate_log_sheet(workbook.create_sheet(SHEET_LOG), result.logs)
+    return workbook
+
+
+def build_master_workbook(records: list[dict]) -> Workbook:
+    workbook = Workbook()
+    ws = workbook.active
+    ws.title = SHEET_MASTER
+    headers = [
+        "اسم الشركة",
+        "نوع الملف",
+        "الشهر والسنة",
+        "ملفات المراجعة",
+        "عدد الفواتير التي تمت مراجعتها",
+        "عدد الفواتير المتطابقة",
+        "عدد الفواتير التي بها اختلافات",
+        "ملخص الملاحظات والاختلافات",
+        "تاريخ المراجعة",
+    ]
+    rows = build_master_sheet_rows(records)
+
+    def style_master(row_idx: int, header: str, cell) -> None:
+        cell.font = _FONT_BOLD if header in ("اسم الشركة", "عدد الفواتير التي بها اختلافات") else _FONT_NORMAL
+        if row_idx % 2 == 1:
+            cell.fill = _fill("F8FAFC")
+        if header == "عدد الفواتير التي بها اختلافات" and isinstance(cell.value, (int, float)) and cell.value > 0:
+            cell.fill = _fill("FFEB9C")
+            cell.font = _FONT_BOLD
+
+    _write_table(ws, headers, rows, style_master)
+    _style_header(ws, "2F5597", Font(color="FFFFFF", bold=True))
+    return workbook
+
+
+def build_multimonth_workbook(records: list[dict], company_name: str, selected_periods: list[str]) -> Workbook:
+    workbook = Workbook()
+    ws = workbook.active
+    ws.title = SHEET_MULTIMONTH
+    headers = [
+        "الشهر",
+        "اسم الشركة",
+        "نوع الملف",
+        "رقم الفاتورة",
+        "تاريخ الفاتورة",
+        "اسم العميل / المورد",
+        "رقم التسجيل",
+        "نوع الاختلاف",
+        "قيمة الفرق",
+        "الملاحظات",
+        "عدد مرات التكرار",
+    ]
+    rows = build_multimonth_difference_rows(records, company_name, selected_periods)
+
+    def style_mm(row_idx: int, header: str, cell) -> None:
+        cell.font = _FONT_BOLD if header in ("الشهر", "رقم الفاتورة", "قيمة الفرق") else _FONT_NORMAL
+        if row_idx % 2 == 1:
+            cell.fill = _fill("FFFDF5")
+        if header == "قيمة الفرق":
+            cell.fill = _fill("FFEB9C")
+
+    _write_table(ws, headers, rows, style_mm)
+    _style_header(ws, "1F4E78", Font(color="FFFFFF", bold=True))
+    return workbook
+
+
+def build_report_filename(label_1: str, label_2: str, prefix: str = "Report") -> str:
+    def safe(label: str) -> str:
+        return re.sub(r'[\\/:*?"<>|\s]+', "_", label).strip("_")
+
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return f"{prefix}_{safe(label_1)}_{safe(label_2)}_{stamp}.xlsx"
+
+
+def save_workbook(workbook: Workbook, filename: str, directories: list[Path]) -> Path:
+    candidates = [*directories, Path.home() / "Documents", Path.home(), Path(tempfile.gettempdir())]
+    last_error: Optional[Exception] = None
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            target = directory / filename
+            workbook.save(target)
+            return target
+        except (PermissionError, OSError) as exc:
+            last_error = exc
+    raise ComparisonError(f"تعذر حفظ التقرير في أي مجلد.\nآخر خطأ: {last_error}")
+
+
+def save_report(result: ComparisonResult, filename: str, directories: list[Path]) -> Path:
+    return save_workbook(build_report_workbook(result), filename, directories)
+
+
+# =============================================================================
+# 7) General helpers
+# =============================================================================
+
+@dataclass
+class ComparisonJob:
+    """One pair of sources to compare (the UI may run one or two of them per click)."""
+
+    type_1: str
+    type_2: str
+    path_1: Path
+    path_2: Path
+    tx_1: str
+    tx_2: str
+
+
+@dataclass
+class ComparisonOutcome:
+    """Everything the UI needs after one comparison finished and its report was saved."""
+
+    result: ComparisonResult
+    report_path: Path
+    job: ComparisonJob
+    company_name: str
+    summary: str = ""
+
+
+def plan_comparisons(selected_types: list[str]) -> list[tuple[str, str]]:
+    """Decide which pairs of sources to compare for the chosen file slots.
+
+    Two files -> one comparison (in the fixed order SAP, e-invoice, dump).
+    Three files -> SAP vs e-invoice, then e-invoice vs dump: the e-invoice file is the common
+    reference of both comparison workflows.
+    """
+    chosen = [source for source in SOURCE_TYPES if source in selected_types]
+    if len(chosen) == 2:
+        return [(chosen[0], chosen[1])]
+    if len(chosen) == 3:
+        return [(SOURCE_SAP, SOURCE_EINV), (SOURCE_EINV, SOURCE_DUMP)]
+    return []
+
+
+def same_file(path_a: Path, path_b: Path) -> bool:
+    try:
+        return path_a.resolve() == path_b.resolve()
+    except OSError:
+        return path_a == path_b
+
+
+def resource_path(relative_path: str) -> str:
+    base_path = getattr(sys, "_MEIPASS", None) or os.path.abspath(".")
+    return os.path.join(base_path, relative_path)
+
+
+def open_with_default_app(path: Path) -> bool:
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+        return True
+    except Exception:
+        return False
+
+
+def shorten_filename(name: str, limit: int = 46) -> str:
+    return name if len(name) <= limit else f"{name[:limit - 15]}…{name[-14:]}"
+
+
+def log_exception(trace_text: str) -> Optional[Path]:
+    try:
+        log_path = Path(tempfile.gettempdir()) / "mizan_matcher_errors.log"
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} ---\n{trace_text}\n")
+        return log_path
+    except OSError:
+        return None
+
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, ComparisonError):
+        return str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return "تعذر العثور على أحد الملفات. ربما تم نقله أو حذفه، أعد اختياره من جديد."
+    if isinstance(exc, PermissionError):
+        return ("لا يمكن الوصول إلى الملف. تأكد أنه غير مفتوح في Excel أو برنامج آخر، "
+                "وأن لديك صلاحية قراءته، ثم أعد المحاولة.")
+    if isinstance(exc, ImportError):
+        return (f"مكتبة مطلوبة غير مثبتة:\n{exc}\n\n"
+                "لملفات .xls القديمة ثبّت:  pip install xlrd")
+    if isinstance(exc, (zipfile.BadZipFile, ValueError)):
+        return ("تعذرت قراءة الملف؛ قد يكون تالفاً أو محمياً بكلمة مرور أو ليس بصيغة Excel صحيحة.\n"
+                "جرّب فتحه في Excel وحفظه بصيغة .xlsx ثم أعد المحاولة.")
+    if isinstance(exc, MemoryError):
+        return "حجم الملفات كبير جداً على ذاكرة الجهاز. أغلق البرامج الأخرى أو قسّم الملف إلى أجزاء."
+    return f"حدث خطأ غير متوقع:\n{exc}"
+
+
+def to_arabic_digits(value: int) -> str:
+    return str(value).translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩"))

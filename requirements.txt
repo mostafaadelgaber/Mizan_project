@@ -1,0 +1,9 @@
+customtkinter>=5.2.2
+pandas>=2.0
+openpyxl>=3.1
+xlrd>=2.0.1            # only for legacy .xls files
+xlwings>=0.30          # Excel automation (Windows + Excel)
+pywin32>=306           # pythoncom for COM threads
+pystray>=0.19.5        # system tray
+Pillow>=10.0
+deep-translator>=1.11  # optional: EN->AR translation in the renamer
