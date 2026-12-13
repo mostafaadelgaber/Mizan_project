@@ -102,6 +102,26 @@ SHEET_LOG = "LOG"
 
 SCHEMA_SAP = "قالب SAP الثابت"
 SCHEMA_EINV = "قالب الفاتورة الإلكترونية الثابت"
+SCHEMA_RECEIPT = "قالب الإيصالات الإلكترونية"
+
+# Electronic receipts workbook: line-level tab + all-receipts tab (holds the status)
+SHEET_RECEIPT_DATA = "بيانات الإيصالات"
+SHEET_RECEIPT_ALL = "جميع الإيصالات"
+RECEIPT_COLUMN_MAP = {
+    "رقم الإيصال": COL_INVOICE,
+    "تاريخ الإصدار": COL_DATE,
+    "إسم المشترى": COL_PARTY,
+    "الرقم الضريبى للمشترى": COL_TAX_ID,
+    "الإجمالى": COL_TOTAL,
+    "نوع الإيصال": COL_DOC_TYPE,
+    "الحالة": COL_STATUS,
+}
+RECEIPT_META_COLUMNS = {
+    "تاريخ الإستلام", "كود الصنف", "إسم الكود", "الوصف", "الكمية", "السعر", "القيمة",
+    "سيريال نقطة البيع", "إسم نقطة البيع", "الرقم الضريبى للبائع", "إسم البائع",
+    "عنوان البائع", "رقم المشترى",
+}
+CANCELLED_STATUS_WORDS = ("لاغي", "لاغى", "ملغي", "ملغى", "cancel")
 
 STRICT_COLUMNS = frozenset({COL_DATE, COL_INVOICE, COL_TAX_ID})
 AMOUNT_COLUMNS = frozenset({
@@ -244,7 +264,7 @@ ACCOUNTING_SYNONYMS: dict[str, list[str]] = {
 
 HEADER_KEYWORDS = (
     "فاتور", "تاريخ", "التاريخ", "تسجيل", "ضريب", "اجمال", "داخلي", "اصدار",
-    "مستند", "منتج", "صافي", "خصم", "رسوم", "invoice", "date", "vat", "total", "internal",
+    "مستند", "منتج", "صافي", "خصم", "رسوم", "ايصال", "invoice", "date", "vat", "total", "internal",
 )
 
 
@@ -512,6 +532,7 @@ class LoadedSource:
     mapped_columns: dict[str, str]
     unknown_columns: list[str]
     frame: pd.DataFrame
+    receipt_info: Optional[dict] = None
 
 
 def _detect_header_row(raw: pd.DataFrame) -> tuple[int, bool]:
@@ -532,6 +553,29 @@ def _read_csv_with_fallback(path: Path) -> pd.DataFrame:
     raise ComparisonError(f"تعذرت قراءة ترميز ملف CSV «{path.name}».")
 
 
+def _sheet_to_raw(ws) -> Optional[pd.DataFrame]:
+    """Read one worksheet (read_only mode) into a raw header-less DataFrame."""
+    rows_buf: list[list[object]] = []
+    max_cols = 0
+    for r_idx, row_vals in enumerate(ws.iter_rows(values_only=True)):
+        if r_idx > 250_000:
+            break
+        row_list = list(row_vals)
+        if any(v is not None and str(v).strip() != "" for v in row_list):
+            rows_buf.append(row_list)
+            if len(row_list) > max_cols:
+                max_cols = len(row_list)
+    if not rows_buf or max_cols == 0:
+        return None
+    padded = [r + [None] * (max_cols - len(r)) for r in rows_buf]
+    raw_sheet = pd.DataFrame(padded).dropna(how="all").dropna(axis=1, how="all")
+    if raw_sheet.empty:
+        return None
+    raw_sheet = raw_sheet.reset_index(drop=True)
+    raw_sheet.columns = range(raw_sheet.shape[1])
+    return raw_sheet
+
+
 def _read_xlsx_streaming(path: Path) -> tuple[Optional[pd.DataFrame], int, list[str]]:
     """Stream .xlsx rows with openpyxl read_only mode to reduce memory usage."""
     sheets_read: list[str] = []
@@ -540,26 +584,10 @@ def _read_xlsx_streaming(path: Path) -> tuple[Optional[pd.DataFrame], int, list[
     try:
         wb = load_workbook(filename=path, read_only=True, data_only=True)
         for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            rows_buf: list[list[object]] = []
-            max_cols = 0
-            for r_idx, row_vals in enumerate(ws.iter_rows(values_only=True)):
-                if r_idx > 250_000:
-                    break
-                row_list = list(row_vals)
-                if any(v is not None and str(v).strip() != "" for v in row_list):
-                    rows_buf.append(row_list)
-                    if len(row_list) > max_cols:
-                        max_cols = len(row_list)
-            if not rows_buf or max_cols == 0:
-                continue
-            padded = [r + [None] * (max_cols - len(r)) for r in rows_buf]
-            raw_sheet = pd.DataFrame(padded).dropna(how="all").dropna(axis=1, how="all")
-            if raw_sheet.empty:
+            raw_sheet = _sheet_to_raw(wb[sheet_name])
+            if raw_sheet is None:
                 continue
             sheets_read.append(sheet_name)
-            raw_sheet = raw_sheet.reset_index(drop=True)
-            raw_sheet.columns = range(raw_sheet.shape[1])
             sheet_header_row, found = _detect_header_row(raw_sheet)
             if found:
                 return raw_sheet, sheet_header_row, sheets_read
@@ -579,12 +607,64 @@ def _read_xlsx_streaming(path: Path) -> tuple[Optional[pd.DataFrame], int, list[
     return None, 0, sheets_read
 
 
+def _is_cancelled_status(status: object) -> bool:
+    text = normalize_arabic_text(status).lower()
+    return bool(text) and any(normalize_arabic_text(w).lower() in text for w in CANCELLED_STATUS_WORDS)
+
+
+def _read_receipt_workbook(path: Path) -> Optional[tuple[pd.DataFrame, int, list[str], dict]]:
+    """Detect the electronic receipts workbook (tab 'بيانات الإيصالات') and read it.
+
+    Returns (raw, header_row, sheets_read, receipt_info) or None when the tab is absent.
+    receipt_info["status"] maps receipt number -> status taken from the all-receipts tab.
+    """
+    wb = None
+    try:
+        wb = load_workbook(filename=path, read_only=True, data_only=True)
+        wanted_data = normalize_arabic_text(SHEET_RECEIPT_DATA)
+        wanted_all = normalize_arabic_text(SHEET_RECEIPT_ALL)
+        data_name = next((n for n in wb.sheetnames if normalize_arabic_text(n) == wanted_data), None)
+        if data_name is None:
+            return None
+        all_name = next((n for n in wb.sheetnames if normalize_arabic_text(n) == wanted_all), None)
+        raw = _sheet_to_raw(wb[data_name])
+        if raw is None:
+            return None
+        header_row, _found = _detect_header_row(raw)
+        sheets_read = [data_name]
+        info: dict = {"status": {}, "sheet_all": all_name or "", "sheet_data": data_name}
+        if all_name is not None:
+            raw_all = _sheet_to_raw(wb[all_name])
+            if raw_all is not None:
+                all_header_row, _ = _detect_header_row(raw_all)
+                headers = [normalize_arabic_text(v) for v in raw_all.iloc[all_header_row].tolist()]
+                no_col = headers.index(normalize_arabic_text("رقم الإيصال")) if normalize_arabic_text("رقم الإيصال") in headers else None
+                st_col = headers.index(normalize_arabic_text("الحالة")) if normalize_arabic_text("الحالة") in headers else None
+                if no_col is not None and st_col is not None:
+                    for _, row in raw_all.iloc[all_header_row + 1:].iterrows():
+                        number = normalize_invoice_id(row.iloc[no_col])
+                        if number:
+                            info["status"][number] = normalize_cell(row.iloc[st_col])
+                    sheets_read.append(all_name)
+        return raw, header_row, sheets_read, info
+    except Exception:
+        return None
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+
 def _identify_schema(headers: list[str], user_hint: str) -> str:
     norm_headers = {normalize_arabic_text(h) for h in headers if h}
     sap_hits = sum(1 for h in SAP_FIXED_HEADERS if normalize_arabic_text(h) in norm_headers)
     einv_hits = sum(1 for h in EINV_FIXED_HEADERS if normalize_arabic_text(h) in norm_headers)
     internal_id = normalize_arabic_text("الرقم الداخلى")
     electronic_id = normalize_arabic_text("الرقم الإلكترونى")
+    if all(normalize_arabic_text(h) in norm_headers for h in ("رقم الإيصال", "إسم المشترى", "الإجمالى")):
+        return SCHEMA_RECEIPT
     if einv_hits >= 8 and (internal_id in norm_headers or electronic_id in norm_headers):
         return SCHEMA_EINV
     if (
@@ -661,8 +741,16 @@ def load_invoice_file(
     sheets_read: list[str] = []
     raw: Optional[pd.DataFrame] = None
     header_row = 0
+    receipt_info: Optional[dict] = None
 
-    if path.suffix.lower() == ".csv":
+    if path.suffix.lower() == ".xlsx":
+        receipt_book = _read_receipt_workbook(path)
+        if receipt_book is not None:
+            raw, header_row, sheets_read, receipt_info = receipt_book
+
+    if raw is not None:
+        pass
+    elif path.suffix.lower() == ".csv":
         raw = _read_csv_with_fallback(path)
         raw = raw.dropna(how="all").dropna(axis=1, how="all")
         if raw.empty:
@@ -767,6 +855,19 @@ def load_invoice_file(
             raw_df, einv_map, EINV_META_COLUMNS, "بيان مرجعي",
         )
 
+    elif schema_detected == SCHEMA_RECEIPT:
+        standardized_data, mapped_columns, unknown_columns = _map_fixed_schema(
+            raw_df, RECEIPT_COLUMN_MAP, RECEIPT_META_COLUMNS, "بيان مرجعي",
+        )
+        if receipt_info is not None and receipt_info["status"]:
+            status_map = receipt_info["status"]
+            invoice_series = standardized_data.get(COL_INVOICE)
+            if invoice_series is not None and COL_STATUS not in standardized_data:
+                standardized_data[COL_STATUS] = invoice_series.map(lambda v: status_map.get(normalize_invoice_id(v), ""))
+                mapped_columns["الحالة (من تاب جميع الإيصالات)"] = COL_STATUS
+        elif receipt_info is None:
+            receipt_info = {"status": {}, "sheet_all": "", "sheet_data": ""}
+
     else:
         for orig_col in raw_df.columns:
             std_name, recognized = map_to_standard_column(orig_col)
@@ -793,6 +894,7 @@ def load_invoice_file(
         mapped_columns=mapped_columns,
         unknown_columns=unknown_columns,
         frame=final_df,
+        receipt_info=receipt_info,
     )
 
 
@@ -913,10 +1015,14 @@ def _item_similarity_score(item_a: str, item_b: str) -> float:
 class CellComparator:
     def __init__(self, options: ComparisonOptions):
         self.options = options
+        self.receipt_mode = False  # electronic receipts: retail buyers have no tax id
 
     def equal(self, column: str, a: str, b: str) -> bool:
         if a == b:
             return True
+        if column == COL_TAX_ID and self.receipt_mode and (not a or not b):
+            # retail receipt: blank buyer tax id vs a text placeholder (e.g. "مبيعات افراد") in the dump
+            return not any(ch.isdigit() for ch in (a or b))
         if column == COL_DATE:
             return False
         if column == COL_PARTY:
@@ -955,6 +1061,7 @@ class InvoiceComparer:
         self.progress = progress
         self.comparator = CellComparator(options)
         self.logs: list[LogEntry] = []
+        self.cancelled_receipts: dict[str, str] = {}
 
     def _log(self, category: str, details: str) -> None:
         self.logs.append(LogEntry(
@@ -964,9 +1071,14 @@ class InvoiceComparer:
         ))
 
     @staticmethod
+    def _is_receipt_source(source: LoadedSource) -> bool:
+        return source.schema_detected.startswith(SCHEMA_RECEIPT)
+
+    @staticmethod
     def _is_einvoice_source(source: LoadedSource) -> bool:
         return (
             source.schema_detected.startswith(SCHEMA_EINV)
+            or source.schema_detected.startswith(SCHEMA_RECEIPT)
             or normalize_arabic_text(source.source_type) == normalize_arabic_text("الفاتورة الإلكترونية")
         )
 
@@ -982,6 +1094,7 @@ class InvoiceComparer:
         has_total = COL_TOTAL in df.columns
         has_status = COL_STATUS in df.columns
         is_einv = self._is_einvoice_source(source)
+        is_receipt = self._is_receipt_source(source)
 
         records: list[dict] = []
         excluded_count = 0
@@ -1005,7 +1118,13 @@ class InvoiceComparer:
             vat_val = to_decimal(row.get(COL_VAT, 0))
             tot_val = to_decimal(row.get(COL_TOTAL, 0)) if has_total else net_val + vat_val
 
-            if is_einv and has_status:
+            if is_receipt and has_status and _is_cancelled_status(status):
+                excluded_count += 1  # logged once per receipt by _audit_receipts
+                if inv_no:
+                    self.cancelled_receipts.setdefault(inv_no, status)
+                continue
+
+            if is_einv and has_status and not (is_receipt and not status):
                 if status.strip().lower() != "valid":
                     excluded_count += 1
                     display_inv = inv_no or f"صف #{idx}"
@@ -1212,6 +1331,12 @@ class InvoiceComparer:
         src_2 = load_invoice_file(path_2, label_2, tx_type_2)
         self._log_source("2", path_2, src_2)
 
+        self.cancelled_receipts = {}
+        receipt_mode = self._is_receipt_source(src_1) or self._is_receipt_source(src_2)
+        self.comparator.receipt_mode = receipt_mode
+        if receipt_mode:
+            self._fill_blank_dump_dates(src_1, src_2)
+
         columns, ignored, missing = self._resolve_columns(src_1, src_2)
         self._log("الأعمدة المقارَنة", ", ".join(columns))
         if ignored:
@@ -1230,6 +1355,15 @@ class InvoiceComparer:
         self.progress("جاري تجميع البنود المعفاة والخاضعة وتنظيف الفواتير...")
         rows_1, duplicates_1, merged_1, excluded_1 = self._prepare_invoices(src_1, label_1)
         rows_2, duplicates_2, merged_2, excluded_2 = self._prepare_invoices(src_2, label_2)
+
+        if receipt_mode:
+            receipt_is_first = self._is_receipt_source(src_1)
+            self._audit_receipts(
+                src_1 if receipt_is_first else src_2,
+                label_1 if receipt_is_first else label_2,
+                label_2 if receipt_is_first else label_1,
+                [*rows_2, *duplicates_2] if receipt_is_first else [*rows_1, *duplicates_1],
+            )
 
         candidate_dates = [r.get(COL_DATE, "") for r in (*rows_1, *rows_2) if r.get(COL_DATE)]
         resolved_period = normalize_period(period, candidate_dates)
@@ -1505,6 +1639,110 @@ class InvoiceComparer:
             note=note,
             signature=sig,
         )
+
+    def _fill_blank_dump_dates(self, src_1: LoadedSource, src_2: LoadedSource) -> None:
+        """Dump sheets often show the date only on the first row of each day; carry it down."""
+        for src in (src_1, src_2):
+            if self._is_receipt_source(src) or COL_DATE not in src.frame.columns or COL_INVOICE not in src.frame.columns:
+                continue
+            frame = src.frame
+            blank = frame[COL_DATE].map(_is_blank)
+            has_invoice = ~frame[COL_INVOICE].map(_is_blank)
+            if not blank.any() or blank.all():
+                continue
+            filled = frame[COL_DATE].where(~blank).ffill()
+            to_fill = blank & has_invoice & filled.notna()
+            if to_fill.any():
+                frame.loc[to_fill, COL_DATE] = filled[to_fill]
+                self._log(
+                    "تعبئة تواريخ",
+                    f"[{src.path.name}] تم ترحيل التاريخ لأسفل في {int(to_fill.sum())} صف لأن خلايا التاريخ فارغة "
+                    f"(تنسيق خلايا مدمجة) ليتم مقارنتها مع تاريخ الإيصال",
+                )
+
+    @staticmethod
+    def _receipt_sort_key(number: str) -> tuple[str, int]:
+        groups = re.findall(r"\d+", number)
+        if not groups:
+            return number, -1
+        return re.sub(r"\d+$", "", number), int(groups[-1])
+
+    def _audit_receipts(self, src: LoadedSource, label: str, other_label: str, other_rows: list[dict]) -> None:
+        """LOG entries for cancelled receipts and gaps in the receipt-number sequence."""
+        info = src.receipt_info or {}
+        status_map: dict[str, str] = dict(info.get("status", {}))
+        other_numbers = {r.get(COL_INVOICE, "") for r in other_rows if r.get(COL_INVOICE)}
+        present = {normalize_invoice_id(v) for v in src.frame[COL_INVOICE] if not _is_blank(v)} if COL_INVOICE in src.frame.columns else set()
+
+        # --- 1) cancelled receipts: state of each one + its presence in the other file ---
+        cancelled = dict(self.cancelled_receipts)
+        for number, status in status_map.items():
+            if _is_cancelled_status(status):
+                cancelled.setdefault(number, status)
+        for number in sorted(cancelled, key=self._receipt_sort_key):
+            where = "موجود في تاب بيانات الإيصالات" if number in present else "غير موجود في تاب بيانات الإيصالات (يظهر في تاب جميع الإيصالات فقط)"
+            if number in other_numbers:
+                self._log(
+                    "إيصال لاغي مدرج بالتفريغ",
+                    f"[{label}] الإيصال رقم ({number}) حالته ({cancelled[number]}) أي إيصال لاغي، {where} — "
+                    f"ومع ذلك تم إدراجه بالخطأ في [{other_label}] ويجب حذفه من التفريغ",
+                )
+            else:
+                self._log(
+                    "إيصال لاغي",
+                    f"[{label}] الإيصال رقم ({number}) حالته ({cancelled[number]}) أي إيصال لاغي، {where} — "
+                    f"وهو غير مدرج في [{other_label}] وهذا وضع طبيعي للإيصال اللاغي",
+                )
+        if not cancelled:
+            self._log("إيصالات لاغية", f"[{label}] لا توجد إيصالات بحالة لاغي في الملف")
+
+        # --- 2) sequence check on the receipt-number column ---
+        sequences: dict[str, set[int]] = defaultdict(set)
+        for number in present:
+            prefix, value = self._receipt_sort_key(number)
+            if value >= 0:
+                sequences[prefix].add(value)
+        usable = {prefix: values for prefix, values in sequences.items() if len(values) >= 2}
+        if not usable:
+            self._log("فحص تسلسل الإيصالات", f"[{label}] لم يتم فحص التسلسل: لا توجد أرقام إيصالات رقمية كافية")
+            return
+        total_missing = 0
+        for prefix, values in sorted(usable.items()):
+            low, high = min(values), max(values)
+            missing = sorted(set(range(low, high + 1)) - values)
+            shown_prefix = f"البادئة ({prefix}) " if prefix else ""
+            self._log(
+                "فحص تسلسل الإيصالات",
+                f"[{label}] {shown_prefix}من {low} إلى {high} | عدد الأرقام الموجودة: {len(values)} | "
+                f"عدد الأرقام المفقودة: {len(missing)}",
+            )
+            total_missing += len(missing)
+            for number_value in missing[:150]:
+                number = f"{prefix}{number_value}"
+                status = next((st for key, st in status_map.items() if self._receipt_sort_key(key) == (prefix, number_value)), None)
+                in_other = any(self._receipt_sort_key(n) == (prefix, number_value) for n in other_numbers)
+                if status is not None and _is_cancelled_status(status):
+                    state = f"موجود في الملف الإلكتروني كإيصال لاغي (الحالة: {status})"
+                elif status is not None:
+                    state = f"موجود في تاب جميع الإيصالات بحالة ({status}) لكنه غير موجود في تاب بيانات الإيصالات"
+                else:
+                    state = "غير موجود نهائياً في الملف الإلكتروني (لا كإيصال صحيح ولا كإيصال لاغي)"
+                other_state = f"مدرج في [{other_label}]" if in_other else f"غير مدرج في [{other_label}]"
+                self._log(
+                    "فجوة في تسلسل الإيصالات",
+                    f"[{label}] الرقم المفقود ({number}) بين {self._neighbors(sorted(values), number_value)} | "
+                    f"{state} | {other_state}",
+                )
+            if len(missing) > 150:
+                self._log("فجوة في تسلسل الإيصالات", f"[{label}] تم عرض أول 150 رقماً مفقوداً فقط من أصل {len(missing)}")
+        if total_missing == 0:
+            self._log("فحص تسلسل الإيصالات", f"[{label}] التسلسل سليم ولا توجد أرقام مفقودة")
+
+    @staticmethod
+    def _neighbors(sorted_values: list[int], missing_value: int) -> str:
+        before = max((v for v in sorted_values if v < missing_value), default=None)
+        after = min((v for v in sorted_values if v > missing_value), default=None)
+        return f"({before}) و ({after})"
 
     def _log_source(self, number: str, path: Path, src: LoadedSource) -> None:
         tx_info = f" | نوع المعاملة: {src.transaction_type}" if src.transaction_type else ""
