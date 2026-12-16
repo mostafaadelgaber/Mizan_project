@@ -31,8 +31,8 @@ def build_icon_image(size: int = 64):
     d.rectangle((size * 0.34, size * 0.78, size * 0.66, size * 0.84), fill=w)
     for x in (size * 0.2, size * 0.8):
         d.arc((x - size * 0.13, size * 0.34, x + size * 0.13, size * 0.62), 0, 180, fill=w, width=max(2, size // 24))
-        d.line((x, size * 0.3, x - size * 0.13, size * 0.48), fill=w, width=1)
-        d.line((x, size * 0.3, x + size * 0.13, size * 0.48), fill=w, width=1)
+        d.line((x, size * 0.3, x - size * 0.13, size * 0.48), fill=w, width=max(1, size // 40))
+        d.line((x, size * 0.3, x + size * 0.13, size * 0.48), fill=w, width=max(1, size // 40))
     return img
 
 

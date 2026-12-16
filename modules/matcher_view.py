@@ -48,6 +48,9 @@ class MatcherView(ctk.CTkFrame):
             "separators": tk.BooleanVar(value=True),
             "typos": tk.BooleanVar(value=True),
             "merge": tk.BooleanVar(value=True),
+            "normalize_ids": tk.BooleanVar(value=True),
+            "exclude_totals": tk.BooleanVar(value=True),
+            "fill_names": tk.BooleanVar(value=True),
         }
         self.col_vars = {c: tk.BooleanVar(value=True) for c in eng.COMPARABLE_COLUMNS}
         self._build()
@@ -69,7 +72,10 @@ class MatcherView(ctk.CTkFrame):
         middle.grid(row=2, column=0, sticky="ew", pady=8)
         middle.grid_columnconfigure(0, weight=3, uniform="mid")
         middle.grid_columnconfigure(1, weight=2, uniform="mid")
-        self._build_columns(middle).grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        left = ctk.CTkFrame(middle, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self._build_columns(left).pack(fill="x")
+        self._build_cleanup_options(left).pack(fill="x", pady=(6, 0))
         self._build_options(middle).grid(row=0, column=1, sticky="nsew")
 
         bottom = card(self)
@@ -125,6 +131,20 @@ class MatcherView(ctk.CTkFrame):
                 grid, text=name, variable=self.col_vars[name], font=ctk.CTkFont(theme.FONT, 12),
                 fg_color=theme.C_PRIMARY, checkbox_width=18, checkbox_height=18,
             ).grid(row=idx // per_row, column=per_row - 1 - idx % per_row, sticky="e", padx=6, pady=3)
+        return box
+
+    def _build_cleanup_options(self, parent):
+        box = card(parent)
+        label(box, "خيارات التوحيد والتنظيف", 13, True).pack(fill="x", padx=12, pady=(8, 2))
+        texts = {
+            "normalize_ids": "توحيد أرقام الفواتير / استخراج الرقم الجوهري",
+            "exclude_totals": "استبعاد صفوف الإجماليات Total",
+            "fill_names": "تعبئة أسماء Pivot الفارغة",
+        }
+        for key, text in texts.items():
+            ctk.CTkCheckBox(box, text=text, variable=self.opt_vars[key], font=ctk.CTkFont(theme.FONT, 12),
+                            fg_color=theme.C_PRIMARY, checkbox_width=18, checkbox_height=18).pack(anchor="e", padx=12, pady=2)
+        ctk.CTkFrame(box, height=6, fg_color="transparent").pack()
         return box
 
     def _build_options(self, parent):
@@ -223,6 +243,9 @@ class MatcherView(ctk.CTkFrame):
             ignore_tax_id_separators=self.opt_vars["separators"].get(),
             ignore_minor_text_typos=self.opt_vars["typos"].get(),
             merge_exempt_and_taxable_lines=self.opt_vars["merge"].get(),
+            normalize_invoice_numbers=self.opt_vars["normalize_ids"].get(),
+            exclude_total_rows=self.opt_vars["exclude_totals"].get(),
+            fill_pivot_names=self.opt_vars["fill_names"].get(),
             selected_columns=columns,
         )
         company = self.company_var.get().strip() or "شركة غير محددة"
