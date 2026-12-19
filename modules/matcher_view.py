@@ -17,6 +17,7 @@ from core import theme
 from core.log import get_logger
 from core.ui import ProgressRow, button, card, label, page_header
 from modules import matcher_engine as eng
+from modules import word_report
 
 log = get_logger("matcher")
 
@@ -40,6 +41,7 @@ class MatcherView(ctk.CTkFrame):
         self.output_dir: Optional[Path] = None
         self.last_report: Optional[Path] = None
         self._busy = False
+        self._want_word = True
         self._outcomes: list[eng.ComparisonOutcome] = []
         self.company_var = tk.StringVar()
         self.period_var = tk.StringVar()
@@ -51,6 +53,7 @@ class MatcherView(ctk.CTkFrame):
             "normalize_ids": tk.BooleanVar(value=True),
             "exclude_totals": tk.BooleanVar(value=True),
             "fill_names": tk.BooleanVar(value=True),
+            "word_report": tk.BooleanVar(value=True),
         }
         self.col_vars = {c: tk.BooleanVar(value=True) for c in eng.COMPARABLE_COLUMNS}
         self._build()
@@ -140,6 +143,7 @@ class MatcherView(ctk.CTkFrame):
             "normalize_ids": "توحيد أرقام الفواتير / استخراج الرقم الجوهري",
             "exclude_totals": "استبعاد صفوف الإجماليات Total",
             "fill_names": "تعبئة أسماء Pivot الفارغة",
+            "word_report": "إنشاء تقرير Word مختصر",
         }
         for key, text in texts.items():
             ctk.CTkCheckBox(box, text=text, variable=self.opt_vars[key], font=ctk.CTkFont(theme.FONT, 12),
@@ -253,6 +257,7 @@ class MatcherView(ctk.CTkFrame):
             selected_columns=columns,
         )
         company = self.company_var.get().strip() or "شركة غير محددة"
+        self._want_word = self.opt_vars["word_report"].get()  # read on the UI thread
         self._outcomes = []
         self._set_busy(True)
         self.progress.reset("جاري البدء...")
@@ -282,6 +287,8 @@ class MatcherView(ctk.CTkFrame):
                 prefix = "Report" if total == 1 else f"Report_{index}"
                 filename = eng.build_report_filename(company, result.detected_period, prefix=prefix)
                 report_path = eng.save_report(result, filename, [output_dir or default_dir])
+                word_path = self._save_word(
+                    lambda: word_report.build_two_way_docx(result, company, job.path_1.name, job.path_2.name), report_path)
                 record = eng.build_review_record(
                     result=result, company_name=company, transaction_type=job.tx_1, period=result.detected_period,
                     file_1_name=job.path_1.name, file_2_name=job.path_2.name, report_path=report_path)
@@ -291,13 +298,29 @@ class MatcherView(ctk.CTkFrame):
                     file_1_type=job.type_1, file_2_type=job.type_2, report_path=report_path,
                     company_name=company, period=result.detected_period, summary=str(record.get("notes_summary", "")))
                 outcome = eng.ComparisonOutcome(result=result, report_path=report_path, job=job,
-                                                company_name=company, summary=str(record.get("notes_summary", "")))
+                                                company_name=company, summary=str(record.get("notes_summary", "")),
+                                                word_report_path=word_path)
                 self.app.post(lambda o=outcome: self._outcomes.append(o))
             self.app.post(self._on_done)
         except Exception as exc:
             trace = traceback.format_exc()
             log.error("Matching failed: %s", exc)
             self.app.post(lambda e=exc, t=trace: self._on_error(e, t))
+
+    def _save_word(self, build, excel_path: Path) -> Optional[Path]:
+        """Short Word summary next to the Excel report. Never lets a Word problem break the comparison."""
+        if not self._want_word:
+            return None
+        if not word_report.DOCX_AVAILABLE:
+            log.warning("python-docx is not installed; the Word summary was skipped (pip install python-docx)")
+            self.app.post(lambda: self.app.toast_error("مكتبة python-docx غير مثبتة: لم يتم إنشاء تقرير Word"))
+            return None
+        try:
+            return word_report.save_document(build(), excel_path.with_suffix(".docx"))
+        except Exception as exc:
+            log.error("Word summary failed: %s", exc)
+            self.app.post(lambda: self.app.toast_error("تعذر إنشاء تقرير Word المختصر (تم حفظ تقرير Excel)"))
+            return None
 
     def _worker_three_way(self, jobs, company, period, options, output_dir) -> None:
         """SAP + e-invoice + dump in one session and one Excel workbook."""
@@ -328,7 +351,12 @@ class MatcherView(ctk.CTkFrame):
                 file_1_type=eng.SOURCE_SAP, file_2_type=eng.SOURCE_EINV,
                 file_3=paths[eng.SOURCE_DUMP].name, file_3_path=paths[eng.SOURCE_DUMP], file_3_type=eng.SOURCE_DUMP,
                 report_path=report_path, company_name=company, period=result.detected_period, summary=summary)
-            outcome = eng.ThreeWayOutcome(result=result, report_path=report_path, company_name=company, summary=summary)
+            word_path = self._save_word(lambda: word_report.build_three_way_docx(
+                result, company, {s: p.name for s, p in paths.items()}, list(eng.SOURCE_TYPES), eng.SHORT_SOURCE,
+                list(eng.THREE_WAY_PAIRS),
+                {"ok": eng.STATE_OK, "diff": eng.STATE_DIFF, "missing": eng.STATE_MISSING}), report_path)
+            outcome = eng.ThreeWayOutcome(result=result, report_path=report_path, company_name=company, summary=summary,
+                                          word_report_path=word_path)
             self.app.post(lambda o=outcome: self._outcomes.append(o))
             self.app.post(self._on_done)
         except Exception as exc:
@@ -351,12 +379,17 @@ class MatcherView(ctk.CTkFrame):
                 continue
             parts.append(f"مطابق {r.matched_count} • مختلف {r.modified_count} • ناقص {r.missing_count} • مكرر {r.duplicates_count}")
         self.summary.configure(text="   |   ".join(parts))
+        word_files = [o.word_report_path for o in self._outcomes if o.word_report_path]
         names = "، ".join(o.report_path.name for o in self._outcomes)
+        if word_files:
+            names += "\nتقرير Word المختصر: " + "، ".join(p.name for p in word_files)
         self.app.toast.show("✔  تمت المراجعة بنجاح")
         self.app.record_activity("المطابقة", f"تم حفظ التقرير: {names}")
         if messagebox.askyesno("اكتملت المطابقة", f"تم إنشاء التقرير بنجاح:\n{names}\n\nهل تريد فتحه الآن؟"):
             for o in self._outcomes:
                 eng.open_with_default_app(o.report_path)
+            for path in word_files:
+                eng.open_with_default_app(path)
 
     def _on_error(self, exc: Exception, trace: str) -> None:
         self._set_busy(False)

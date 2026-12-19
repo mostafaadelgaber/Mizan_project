@@ -20,6 +20,7 @@ Structure:
     modules/renamer_view.py      renaming page
     modules/sorter_engine.py     Excel automation (xlwings) + background monitor service
     modules/sorter_view.py       automation page
+    modules/word_report.py       short Word (.docx) summary of each comparison (python-docx)
     modules/zip_intake.py        eInvoices.zip: Downloads watcher, ZIP validation, safe PDF extraction
     modules/translation.py       EN->AR translation (library -> web API -> local dictionary), cached
     modules/sorter_popup.py      floating "file detected" popup (run now / dismiss)

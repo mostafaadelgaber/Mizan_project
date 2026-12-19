@@ -44,7 +44,7 @@ FOOTER_TEXT = "Version 0.9_11122026  |  mostafaadel"
 SOURCE_TYPES = ["SAP", "الفاتورة الإلكترونية", "إكسل التفريغ"]
 SOURCE_SAP, SOURCE_EINV, SOURCE_DUMP = SOURCE_TYPES
 TRANSACTION_TYPES = ["بيع (Sales)", "شراء (Purchases)"]
-PARTY_SIMILARITY_THRESHOLD = 0.65
+PARTY_SIMILARITY_THRESHOLD = 0.55
 
 # Unified standard column names used inside the report
 COL_DATE = "التاريخ"
@@ -2688,6 +2688,7 @@ class ComparisonOutcome:
     job: ComparisonJob
     company_name: str
     summary: str = ""
+    word_report_path: Optional[Path] = None
 
 
 # ----------------------------------------------------------------------------- 3-way reconciliation
@@ -2724,13 +2725,14 @@ class ThreeWayOutcome:
     report_path: Path
     company_name: str
     summary: str = ""
+    word_report_path: Optional[Path] = None
 
 
 class ThreeWayComparer:
     """SAP + e-invoice + dump reconciled in one report.
 
     Each pair (SAP/e-invoice, SAP/dump, e-invoice/dump) is compared by the normal InvoiceComparer
-    (same rules: Valid filter, tax/discount columns, 65% Arabic name similarity, number
+    (same rules: Valid filter, tax/discount columns, 55% Arabic name similarity, number
     normalization...). The pair outcomes are then merged per invoice into one consolidated table.
     """
 
