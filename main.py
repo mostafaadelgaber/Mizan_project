@@ -45,7 +45,7 @@ class MizanApp(ctk.CTk):
     def __init__(self, initial_pdfs: list[str]) -> None:
         super().__init__()
         ctk.set_appearance_mode("light")
-        self.title(f"{theme.APP_NAME_AR} | {theme.APP_NAME_EN}")
+        self.title(f"{theme.APP_NAME_AR} | {theme.APP_NAME_EN}  v{theme.APP_VERSION}")
         self.geometry("1180x740")
         self.minsize(1020, 660)
         self.configure(fg_color=theme.C_BG)
@@ -287,6 +287,7 @@ class MizanApp(ctk.CTk):
             self.toast.dismiss()
             try:
                 self.sorter.stop()
+                self.renamer.shutdown()
                 self.tray.stop()
                 if self.ipc:
                     self.ipc.stop()
@@ -377,6 +378,7 @@ def parse_args(argv: list[str]) -> list[str]:
 
 def main() -> int:
     pdfs = parse_args(sys.argv[1:])
+    log.info("%s v%s (updated %s)", theme.APP_NAME_EN, theme.APP_VERSION, theme.APP_UPDATED)
     guard = SingleInstance()
     if not guard.acquire():
         log.info("Another instance is running; forwarding arguments")

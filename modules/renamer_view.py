@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import tkinter as tk
+import zipfile
+from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
@@ -15,6 +19,7 @@ from core import theme
 from core.log import get_logger
 from core.ui import ProgressRow, button, card, label, page_header
 from modules import renamer_engine as eng
+from modules import zip_intake
 
 log = get_logger("renamer_ui")
 
@@ -40,8 +45,20 @@ class RenamerView(ctk.CTkFrame):
         self.template_var = tk.StringVar(value=eng.DEFAULT_TEMPLATE)
         self.translate_var = tk.BooleanVar(value=False)
         self.template_var.trace_add("write", lambda *_: self._on_template_changed())
+        # snapshots read by background threads (Tk variables must only be touched on the UI thread)
+        self._template_snapshot = eng.DEFAULT_TEMPLATE
+        self._translate_snapshot = False
+        self.settings = zip_intake.load_settings()
+        self.watch_var = tk.BooleanVar(value=bool(self.settings.get("watch_downloads", False)))
+        self.watcher = zip_intake.DownloadsZipWatcher(lambda path: self._enqueue_zip(path, "auto"))
+        self._zip_queue: "queue.Queue[Optional[tuple[Path, str, str, bool]]]" = queue.Queue()
+        self._zip_thread: Optional[threading.Thread] = None
+        self._log_open = False
         self._build()
+        self._ui_log(f"ميزان v{theme.APP_VERSION} (آخر تحديث {theme.APP_UPDATED}) — وحدة التسمية جاهزة")
         self.translator.ensure_library_async(lambda: self.app.post(self._on_template_changed))
+        if self.watch_var.get():
+            self._start_watcher()
         eng.refresh_context_menu_if_stale()
         self._refresh_menu_button()
 
@@ -64,6 +81,14 @@ class RenamerView(ctk.CTkFrame):
         button(row, "مسح القائمة", self._clear, "neutral", width=100).pack(side="right")
         self.menu_btn = button(row, "", self._toggle_menu, "neutral", width=190)
         self.menu_btn.pack(side="left")
+        watch_row = ctk.CTkFrame(top, fg_color="transparent")
+        watch_row.pack(fill="x", padx=12, pady=(0, 10))
+        ctk.CTkSwitch(
+            watch_row, text="مراقبة التحميلات: فك ضغط eInvoices.zip وتسمية فواتيره تلقائياً", variable=self.watch_var,
+            command=self._on_watch_toggled, progress_color=theme.C_PRIMARY, font=ctk.CTkFont(theme.FONT, 12),
+        ).pack(side="right")
+        self.watch_state = label(watch_row, "", 11, muted=True)
+        self.watch_state.pack(side="left")
 
         tpl = card(self)
         tpl.grid(row=2, column=0, sticky="ew", pady=8)
@@ -115,8 +140,42 @@ class RenamerView(ctk.CTkFrame):
         self.undo_btn.pack(side="right", padx=6)
         self.counter = label(actions, "", 12, muted=True)
         self.counter.pack(side="left")
+        self._build_log_panel()
         self._on_template_changed()
         self._update_counter()
+
+    def _build_log_panel(self) -> None:
+        panel = card(self)
+        panel.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        head = ctk.CTkFrame(panel, fg_color="transparent")
+        head.pack(fill="x", padx=10, pady=4)
+        self.log_toggle = button(head, "▸ سجل العمليات", self._toggle_log, "neutral", width=140, height=26)
+        self.log_toggle.pack(side="right")
+        self.log_hint = label(head, "", 11, muted=True)
+        self.log_hint.pack(side="right", padx=10)
+        self.log_box = ctk.CTkTextbox(panel, height=92, wrap="word", font=ctk.CTkFont(theme.FONT, 12))
+        self.log_box.configure(state="disabled")
+
+    def _toggle_log(self, force: Optional[bool] = None) -> None:
+        self._log_open = (not self._log_open) if force is None else force
+        if self._log_open:
+            self.log_box.pack(fill="x", padx=10, pady=(0, 8))
+            self.log_toggle.configure(text="▾ سجل العمليات")
+        else:
+            self.log_box.pack_forget()
+            self.log_toggle.configure(text="▸ سجل العمليات")
+
+    def _ui_log(self, text: str, open_panel: bool = False) -> None:
+        """Append a full (never truncated) line to the log panel; safe to call from any thread."""
+        def write() -> None:
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}] {text}\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+            self.log_hint.configure(text=text[:70] + ("…" if len(text) > 70 else ""))
+            if open_panel and not self._log_open:
+                self._toggle_log(True)
+        self.app.post(write)
 
     # ---------------------------------------------------------------- template and preview
     def _reset_template(self) -> None:
@@ -127,6 +186,8 @@ class RenamerView(ctk.CTkFrame):
 
     def _on_template_changed(self) -> None:
         template = self.template_var.get()
+        self._template_snapshot = template
+        self._translate_snapshot = self.translate_var.get()
         error = eng.validate_template(template)
         sample = eng.render_name(template, eng.SAMPLE_VALUES) if not error or error.startswith("يُفضّل") else ""
         if self.items:
@@ -153,6 +214,7 @@ class RenamerView(ctk.CTkFrame):
                 self.tree.item(item["iid"], values=(item["new_name"], item["old_name"], "جاهز للتسمية"))
 
     def _on_translate_toggled(self) -> None:
+        self._translate_snapshot = self.translate_var.get()
         if self.translate_var.get():
             self._translate_pending()
         self._recompute_names()
@@ -185,6 +247,17 @@ class RenamerView(ctk.CTkFrame):
     # ---------------------------------------------------------------- queue
     def add_paths(self, entries) -> int:
         """Entry point for drag & drop, IPC and buttons: files or folders."""
+        zips = []
+        plain = []
+        for entry in entries or []:
+            clean = str(entry or "").strip().strip('"')
+            if clean.lower().endswith(".zip") and os.path.isfile(clean):
+                zips.append(Path(os.path.abspath(clean)))
+            else:
+                plain.append(entry)
+        for zip_path in zips:
+            self._enqueue_zip(zip_path, "drop")
+        entries = plain
         pdfs = eng.collect_pdf_paths(entries)
         template = self.template_var.get()
         facade = self._facade()
@@ -214,7 +287,7 @@ class RenamerView(ctk.CTkFrame):
         return added
 
     def _select_files(self) -> None:
-        files = filedialog.askopenfilenames(title="اختر ملفات PDF", filetypes=[("PDF", "*.pdf")])
+        files = filedialog.askopenfilenames(title="اختر ملفات PDF أو eInvoices.zip", filetypes=[("PDF / ZIP", "*.pdf *.zip"), ("PDF", "*.pdf")])
         if files:
             self.add_paths(files)
 
@@ -306,6 +379,121 @@ class RenamerView(ctk.CTkFrame):
         self._busy = busy
         self.app.set_busy("renamer", busy)
         self.rename_btn.configure(state="disabled" if busy else "normal")
+
+    # ---------------------------------------------------------------- eInvoices.zip intake
+    def _on_watch_toggled(self) -> None:
+        self.settings["watch_downloads"] = bool(self.watch_var.get())
+        zip_intake.save_settings(self.settings)
+        if self.watch_var.get():
+            self._start_watcher()
+        else:
+            self.watcher.stop()
+            self.watch_state.configure(text="المراقبة متوقفة")
+            self._ui_log("تم إيقاف مراقبة مجلد التحميلات", open_panel=True)
+
+    def _start_watcher(self) -> None:
+        self.watcher.start()
+        folder = self.watcher.folder
+        self.watch_state.configure(text=f"المراقبة تعمل: {folder}")
+        self._ui_log(f"بدأت مراقبة مجلد التحميلات ({folder}) — تُعالج الملفات المحمّلة بعد هذه اللحظة فقط", open_panel=True)
+
+    def _enqueue_zip(self, zip_path: Path, source: str) -> None:
+        """Called from the watcher thread or the UI thread; the work runs on one background thread."""
+        self._zip_queue.put((zip_path, source, self._template_snapshot, self._translate_snapshot))
+        if self._zip_thread is None or not self._zip_thread.is_alive():
+            self._zip_thread = threading.Thread(target=self._zip_worker, daemon=True, name="zip-intake")
+            self._zip_thread.start()
+
+    def _zip_worker(self) -> None:
+        while True:
+            try:
+                job = self._zip_queue.get(timeout=5)
+            except queue.Empty:
+                return
+            if job is None:
+                return
+            try:
+                self._process_zip(*job)
+            except Exception as exc:  # never let a bad archive kill the worker
+                log.exception("Zip intake failed")
+                self._ui_log(f"✕ خطأ غير متوقع أثناء معالجة الأرشيف: {exc}", open_panel=True)
+
+    def _process_zip(self, zip_path: Path, source: str, template: str, translate: bool) -> None:
+        mode = "تحميل تلقائي" if source == "auto" else "سحب وإفلات"
+        name = zip_path.name
+        self.app.post(lambda: self.app.set_busy("renamer", True))
+        try:
+            self._ui_log(f"[{mode}] تم اكتشاف الملف المضغوط: {name}", open_panel=True)
+            log.info("Zip intake (%s): %s", source, zip_path)
+            ok, reason = zip_intake.validate_zip(zip_path)
+            if not ok:
+                self._ui_log(f"✕ تعذر استخدام «{name}»: {reason}", open_panel=True)
+                self.app.post(lambda: self.app.toast_error(f"{name}: {reason}"))
+                return
+            self._ui_log("✔ التحقق: الملف ZIP صالح ويحتوي ملفات PDF")
+            target = zip_path.parent
+            try:
+                extracted, skipped = zip_intake.extract_pdfs(zip_path, target)
+            except (OSError, zipfile.BadZipFile) as exc:
+                self._ui_log(f"✕ فشل فك الضغط: {exc}", open_panel=True)
+                self.app.post(lambda: self.app.toast_error("فشل فك ضغط الملف"))
+                return
+            extra = f" (تم تجاهل {skipped} ملف غير PDF)" if skipped else ""
+            self._ui_log(f"✔ تم فك الضغط إلى: {target} — {len(extracted)} ملف PDF{extra}")
+
+            translator = self.translator if translate else None
+            items: list[dict] = []
+            skipped_rows: list[tuple[str, str]] = []
+            for path in extracted:
+                folder, old_name = os.path.split(path)
+                outcome = eng.parse_invoice_name(old_name)
+                if outcome.parsed:
+                    new_name = eng.render_name(template, eng.values_for(outcome.parsed, translator), folder)
+                    items.append({"id": path, "path": path, "new_name": new_name, "old_name": old_name})
+                else:
+                    skipped_rows.append((path, outcome.reason))
+            if translator is not None:
+                translator.save()
+            done, errors = eng.rename_batch(items, lambda cur, tot: self.app.post(
+                lambda: self.progress.update_progress(cur / max(tot, 1), f"{name}: {cur}/{tot}")))
+            renamed = sum(1 for d in done if d.get("new"))
+            self.app.post(lambda: self._after_zip(name, items, done, skipped_rows))
+            self._ui_log(f"✔ تمت إعادة تسمية {renamed} فاتورة من {len(items)} (تخطي {len(skipped_rows)} ملف لا يطابق الصيغة)", open_panel=True)
+            for line in errors[:10]:
+                self._ui_log(f"✕ {line}")
+            for path, why in skipped_rows[:10]:
+                self._ui_log(f"⚠ تم تخطي {os.path.basename(path)}: {why}")
+            self.app.post(lambda: self.app.toast.show(f"✔  تمت إعادة تسمية {renamed} فاتورة من {name}"))
+            self.app.post(lambda: self.app.record_activity("تسمية الـ PDF", f"{name}: تمت إعادة تسمية {renamed} فاتورة"))
+            log.info("Zip intake finished: %d renamed, %d skipped, %d errors", renamed, len(skipped_rows), len(errors))
+        finally:
+            self.app.post(lambda: self.app.set_busy("renamer", self._busy))
+
+    def _after_zip(self, zip_name: str, items: list[dict], done: list[dict], skipped_rows: list[tuple[str, str]]) -> None:
+        by_id = {i["id"]: i for i in items}
+        for rec in done:
+            item = by_id.get(rec["id"])
+            if not item:
+                continue
+            final = rec.get("new")
+            shown = os.path.basename(final) if final else item["new_name"]
+            iid = self.tree.insert("", "end", values=(shown, item["old_name"], "تمت التسمية ✓" if final else "فشل ✕"),
+                                   tags=("done" if final else "error",))
+            path = final or item["path"]
+            self._keys.add(os.path.normcase(path))
+            self.items.append({"path": path, "folder": os.path.dirname(path), "old_name": os.path.basename(path),
+                               "parsed": None, "new_name": shown, "status": "done" if final else "error", "iid": iid})
+        for path, why in skipped_rows:
+            iid = self.tree.insert("", "end", values=("--- " + why + " ---", os.path.basename(path), "تخطي"), tags=("skip",))
+            self._keys.add(os.path.normcase(path))
+            self.items.append({"path": path, "folder": os.path.dirname(path), "old_name": os.path.basename(path),
+                               "parsed": None, "new_name": None, "status": "skip", "iid": iid})
+        self.progress.update_progress(1.0, f"اكتملت معالجة {zip_name}")
+        self._update_counter()
+
+    def shutdown(self) -> None:
+        self.watcher.stop()
+        self._zip_queue.put(None)
 
     # ---------------------------------------------------------------- context menu
     def _refresh_menu_button(self) -> None:

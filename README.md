@@ -10,6 +10,8 @@ Run:
 
 Structure:
 
+    version.py                   single source of the app version (see VERSIONING.md)
+    bump_version.py              bump patch/minor/major + git pre-commit hook
     main.py                      shell: icon rail sidebar, dashboard, footer, tray, drag & drop, IPC
     core/                        paths, logging, single instance, toast, tray, drag & drop, UI helpers
     modules/matcher_engine.py    invoice matching engine (Decimal logic, reports, history)
@@ -18,7 +20,11 @@ Structure:
     modules/renamer_view.py      renaming page
     modules/sorter_engine.py     Excel automation (xlwings) + background monitor service
     modules/sorter_view.py       automation page
+    modules/zip_intake.py        eInvoices.zip: Downloads watcher, ZIP validation, safe PDF extraction
+    modules/translation.py       EN->AR translation (library -> web API -> local dictionary), cached
     modules/sorter_popup.py      floating "file detected" popup (run now / dismiss)
 
 Data lives in %APPDATA%\Mizan (history, reviews, translation cache, undo log, mizan.log).
 Optional: fill CODE_COLUMNS_TO_TINT / CODE_COLUMNS_TO_HIDE in modules/sorter_engine.py.
+
+Version: see version.py (currently shown in the window title and the footer). After every change run `python bump_version.py patch`.

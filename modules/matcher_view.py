@@ -219,6 +219,7 @@ class MatcherView(ctk.CTkFrame):
         if self._busy:
             return
         selected = [s for s in eng.SOURCE_TYPES if self.paths[s] is not None]
+        three_way = eng.is_three_way(selected)
         pairs = eng.plan_comparisons(selected)
         if not pairs:
             messagebox.showwarning("بيانات ناقصة", "اختر ملفين على الأقل من الأقسام الثلاثة قبل البدء.")
@@ -231,6 +232,9 @@ class MatcherView(ctk.CTkFrame):
             if not self.paths[s].exists():
                 messagebox.showerror("ملف غير موجود", f"تعذر العثور على ملف {s}:\n{self.paths[s]}")
                 return
+        if three_way:
+            # 3 files: one reconciliation workbook (SAP + e-invoice + dump)
+            pairs = list(eng.THREE_WAY_PAIRS)
         jobs = [eng.ComparisonJob(a, b, self.paths[a], self.paths[b], self.tx_vars[a].get(), self.tx_vars[b].get()) for a, b in pairs]
         if any(eng.same_file(j.path_1, j.path_2) for j in jobs) and not messagebox.askyesno("نفس الملف", "اخترت الملف نفسه مرتين. هل تريد المتابعة؟"):
             return
@@ -252,8 +256,9 @@ class MatcherView(ctk.CTkFrame):
         self._outcomes = []
         self._set_busy(True)
         self.progress.reset("جاري البدء...")
+        target = self._worker_three_way if three_way else self._worker
         threading.Thread(
-            target=self._worker, args=(jobs, company, self.period_var.get().strip(), options, self.output_dir),
+            target=target, args=(jobs, company, self.period_var.get().strip(), options, self.output_dir),
             daemon=True, name="matcher-worker").start()
 
     def _worker(self, jobs, company, period, options, output_dir) -> None:
@@ -294,6 +299,43 @@ class MatcherView(ctk.CTkFrame):
             log.error("Matching failed: %s", exc)
             self.app.post(lambda e=exc, t=trace: self._on_error(e, t))
 
+    def _worker_three_way(self, jobs, company, period, options, output_dir) -> None:
+        """SAP + e-invoice + dump in one session and one Excel workbook."""
+        try:
+            paths: dict = {}
+            tx_types: dict = {}
+            for job in jobs:  # values were captured on the UI thread (Tk variables are not thread-safe)
+                paths[job.type_1], paths[job.type_2] = job.path_1, job.path_2
+                tx_types[job.type_1], tx_types[job.type_2] = job.tx_1, job.tx_2
+            total_stages = 3 * (STAGES_PER_JOB - 1) + 1
+            stage = {"n": 0}
+
+            def on_progress(msg: str) -> None:
+                stage["n"] += 1
+                value = min(stage["n"], total_stages) / (total_stages + 1)
+                self.app.post(lambda: self.progress.update_progress(value, msg))
+
+            result = eng.ThreeWayComparer(options, progress=on_progress).compare(paths, tx_types, company_name=company, period=period)
+            self.app.post(lambda: self.progress.update_progress(0.96, "جاري إنشاء تقرير Excel وتنسيقه..."))
+            workbook = eng.build_three_way_workbook(result)
+            filename = eng.build_report_filename(company, result.detected_period, prefix="Report_3Way")
+            report_path = eng.save_workbook(workbook, filename, [output_dir or paths[eng.SOURCE_SAP].parent])
+            summary = (f"مطابقة في الثلاثة {result.counts[eng.STATE_OK]} | اختلافات {result.counts[eng.STATE_DIFF]} | "
+                       f"ناقصة {result.counts[eng.STATE_MISSING]}")
+            eng.add_history_entry(
+                paths[eng.SOURCE_SAP].name, paths[eng.SOURCE_EINV].name,
+                file_1_path=paths[eng.SOURCE_SAP], file_2_path=paths[eng.SOURCE_EINV],
+                file_1_type=eng.SOURCE_SAP, file_2_type=eng.SOURCE_EINV,
+                file_3=paths[eng.SOURCE_DUMP].name, file_3_path=paths[eng.SOURCE_DUMP], file_3_type=eng.SOURCE_DUMP,
+                report_path=report_path, company_name=company, period=result.detected_period, summary=summary)
+            outcome = eng.ThreeWayOutcome(result=result, report_path=report_path, company_name=company, summary=summary)
+            self.app.post(lambda o=outcome: self._outcomes.append(o))
+            self.app.post(self._on_done)
+        except Exception as exc:
+            trace = traceback.format_exc()
+            log.error("Three-way matching failed: %s", exc)
+            self.app.post(lambda e=exc, t=trace: self._on_error(e, t))
+
     def _on_done(self) -> None:
         self._set_busy(False)
         self.progress.update_progress(1.0, "اكتملت المراجعة")
@@ -304,6 +346,9 @@ class MatcherView(ctk.CTkFrame):
         parts = []
         for o in self._outcomes:
             r = o.result
+            if isinstance(o, eng.ThreeWayOutcome):
+                parts.append(f"ثلاثي: مطابق {r.counts[eng.STATE_OK]} • اختلاف {r.counts[eng.STATE_DIFF]} • ناقص {r.counts[eng.STATE_MISSING]}")
+                continue
             parts.append(f"مطابق {r.matched_count} • مختلف {r.modified_count} • ناقص {r.missing_count} • مكرر {r.duplicates_count}")
         self.summary.configure(text="   |   ".join(parts))
         names = "، ".join(o.report_path.name for o in self._outcomes)

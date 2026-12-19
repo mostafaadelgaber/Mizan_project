@@ -35,6 +35,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from core.paths import app_data_dir
+from version import APP_VERSION, LAST_UPDATE
 
 APP_TITLE = "invoice matcher"
 APP_SUBTITLE = "أداة مطابقة الفواتير"
@@ -123,6 +124,8 @@ RECEIPT_META_COLUMNS = {
     "سيريال نقطة البيع", "إسم نقطة البيع", "الرقم الضريبى للبائع", "إسم البائع",
     "عنوان البائع", "رقم المشترى",
 }
+RETAIL_SALES_TEXT = "مبيعات افراد"  # normalized form of «مبيعات أفراد»
+RETAIL_ALERT_LIMIT = 300
 CANCELLED_STATUS_WORDS = ("لاغي", "لاغى", "ملغي", "ملغى", "cancel")
 
 STRICT_COLUMNS = frozenset({COL_DATE, COL_INVOICE, COL_TAX_ID})
@@ -1106,9 +1109,10 @@ class CellComparator:
             core = _core_invoice_number(a)
             if core and core == _core_invoice_number(b):
                 return True
-        if column == COL_TAX_ID and self.receipt_mode and (not a or not b):
-            # retail receipt: blank buyer tax id vs a text placeholder (e.g. "مبيعات افراد") in the dump
-            return not any(ch.isdigit() for ch in (a or b))
+        if column == COL_TAX_ID and self.receipt_mode and (a in ("", "0") or b in ("", "0")):
+            # retail receipt: empty buyer tax id (0) vs a text placeholder (e.g. "مبيعات افراد") in the dump
+            other = b if a in ("", "0") else a
+            return other in ("", "0") or not any(ch.isdigit() for ch in other)
         if column == COL_DATE:
             return False
         if column == COL_PARTY:
@@ -1184,6 +1188,9 @@ class InvoiceComparer:
 
         records: list[dict] = []
         excluded_count = 0
+        has_tax_col = COL_TAX_ID in df.columns
+        zero_filled_docs: list[str] = []
+        retail_rows = retail_with_id = 0
 
         for idx, row in enumerate(df.to_dict("records"), start=1):
             inv_no = (
@@ -1226,6 +1233,27 @@ class InvoiceComparer:
                     )
                     continue
 
+            if has_tax_col:
+                display_doc = inv_no or f"صف #{idx}"
+                tax_digits = re.sub(r"\D", "", tax_id)
+                if RETAIL_SALES_TEXT in normalize_arabic_text(party):
+                    # "مبيعات أفراد": the registration number must be empty or 0
+                    retail_rows += 1
+                    if tax_digits.strip("0"):
+                        retail_with_id += 1
+                        if retail_with_id <= RETAIL_ALERT_LIMIT:
+                            self._log(
+                                "تنبيه مبيعات أفراد",
+                                f"[{label}] مبيعات أفراد برقم تسجيل/رقم قومي غير صفري | المستند: ({display_doc}) | "
+                                f"الصف: {idx} | التاريخ: {inv_date or 'غير محدد'} | الاسم: ({party}) | "
+                                f"رقم التسجيل: ({tax_id}) | الإجمالي: {format_decimal(tot_val)}",
+                            )
+                    else:
+                        tax_id = "0"
+                elif not tax_id:
+                    tax_id = "0"  # an empty registration number is treated as 0
+                    zero_filled_docs.append(display_doc)
+
             tax_type = normalize_arabic_text(row.get(RAW_TAX_TYPE, "")) if has_tax_type else ""
             rate_raw = row.get(RAW_TAX_RATE, None) if has_tax_rate else None
             tax_rate = Decimal("-1") if _is_blank(rate_raw) else to_decimal(rate_raw)
@@ -1264,7 +1292,29 @@ class InvoiceComparer:
                     format_decimal(tot_val), item_name,
                 ),
             })
+        self._log_registration_rules(label, zero_filled_docs, retail_rows, retail_with_id)
         return records, excluded_count
+
+    def _log_registration_rules(self, label: str, zero_docs: list[str], retail_rows: int, retail_with_id: int) -> None:
+        if retail_rows:
+            overflow = max(0, retail_with_id - RETAIL_ALERT_LIMIT)
+            self._log(
+                "فحص مبيعات أفراد",
+                f"[{label}] عدد سجلات مبيعات أفراد: {retail_rows} | بها رقم تسجيل/رقم قومي غير صفري: {retail_with_id}"
+                + (f" (تم عرض أول {RETAIL_ALERT_LIMIT} تنبيهاً فقط)" if overflow else "")
+                + ("" if retail_with_id else " | جميعها بدون رقم تسجيل (0) وهذا هو الوضع الصحيح"),
+            )
+        if zero_docs:
+            self._log(
+                "رقم التسجيل الفارغ = 0",
+                f"[{label}] تم اعتبار رقم التسجيل الفارغ (0) في {len(zero_docs)} مستند",
+            )
+            chunk = 30
+            for start in range(0, min(len(zero_docs), chunk * 20), chunk):
+                part = zero_docs[start:start + chunk]
+                self._log("رقم التسجيل الفارغ = 0", f"[{label}] المستندات: {' ، '.join(part)}")
+            if len(zero_docs) > chunk * 20:
+                self._log("رقم التسجيل الفارغ = 0", f"[{label}] تم عرض أول {chunk * 20} مستنداً فقط من أصل {len(zero_docs)}")
 
     def _prepare_invoices(
         self,
@@ -1411,6 +1461,7 @@ class InvoiceComparer:
     ) -> ComparisonResult:
         self.logs.clear()
         tx_desc = f" | النوع: [{tx_type_1 or 'غير محدد'} ↔ {tx_type_2 or 'غير محدد'}]"
+        self._log("إصدار البرنامج", f"ميزان v{APP_VERSION} (آخر تحديث {LAST_UPDATE})")
         self._log("بدء العملية", f"بدء مقارنة [{label_1}] مع [{label_2}]{tx_desc}")
 
         self.progress("جاري قراءة الملف الأول وتحليل هيكله...")
@@ -2017,6 +2068,7 @@ def save_history(entries: list[dict]) -> bool:
 
 HISTORY_DETAIL_KEYS = (
     "file_1_path", "file_2_path", "file_1_type", "file_2_type",
+    "file_3", "file_3_path", "file_3_type",
     "report_path", "company_name", "period", "summary",
 )
 
@@ -2111,7 +2163,7 @@ def describe_history_entry(entry: dict, reviews: Optional[list[dict]] = None) ->
             summary = summary or str(review.get("notes_summary", "") or "")
 
     files: list[dict] = []
-    for slot in (1, 2):
+    for slot in (1, 2, 3):
         name = str(entry.get(f"file_{slot}", "") or "")
         if not name:
             continue
@@ -2125,7 +2177,7 @@ def describe_history_entry(entry: dict, reviews: Optional[list[dict]] = None) ->
             kind = ""
         files.append({
             "kind": kind,
-            "label": kind or ("الملف الأول" if slot == 1 else "الملف الثاني"),
+            "label": kind or ("الملف الأول", "الملف الثاني", "الملف الثالث")[slot - 1],
             "name": name,
             "path": path_text,
             "state": classify_file_state(path_text),
@@ -2133,8 +2185,8 @@ def describe_history_entry(entry: dict, reviews: Optional[list[dict]] = None) ->
         })
 
     kinds = [item["kind"] for item in files]
-    if len(files) == 2 and all(kinds):
-        title = f"{files[0]['kind']}  ↔  {files[1]['kind']}"
+    if len(files) in (2, 3) and all(kinds):
+        title = "  ↔  ".join(item["kind"] for item in files)
     else:
         title = "  ↔  ".join(shorten_filename(item["name"], 22) for item in files) or "مقارنة"
 
@@ -2386,7 +2438,7 @@ def _write_table(ws, headers: list[str], rows: list[dict], styler) -> None:
         for column_number, header in enumerate(headers, start=1):
             value = row.get(header, "")
             cell = ws.cell(row=row_number, column=column_number)
-            _set_cell(cell, value, is_amount=(header in AMOUNT_COLUMNS or header == "قيمة الفرق"))
+            _set_cell(cell, value, is_amount=(header in AMOUNT_COLUMNS or header == "قيمة الفرق" or header.startswith("الإجمالي في ")))
             cell.border = _BORDER
             styler(row_number - 2, header, cell)
             widths[column_number - 1] = max(widths[column_number - 1], len(str(value)))
@@ -2636,6 +2688,385 @@ class ComparisonOutcome:
     job: ComparisonJob
     company_name: str
     summary: str = ""
+
+
+# ----------------------------------------------------------------------------- 3-way reconciliation
+SHEET_THREE = "المقارنة الثلاثية"
+SHEET_THREE_SUMMARY = "ملخص المصادر الثلاثة"
+SHORT_SOURCE = {SOURCE_SAP: "SAP", SOURCE_EINV: "الإلكتروني", SOURCE_DUMP: "التفريغ"}
+THREE_WAY_PAIRS = [(SOURCE_SAP, SOURCE_EINV), (SOURCE_SAP, SOURCE_DUMP), (SOURCE_EINV, SOURCE_DUMP)]
+STATE_OK, STATE_DIFF, STATE_MISSING, STATE_NA = "ok", "diff", "missing", "na"
+
+
+def is_three_way(selected_types: list[str]) -> bool:
+    return all(source in selected_types for source in SOURCE_TYPES)
+
+
+@dataclass
+class ThreeWayResult:
+    labels: dict
+    pair_results: dict
+    rows: list
+    counts: Counter
+    logs: list
+    company_name: str
+    detected_period: str = ""
+    source_stats: dict = field(default_factory=dict)
+
+    @property
+    def total_invoices(self) -> int:
+        return len(self.rows)
+
+
+@dataclass
+class ThreeWayOutcome:
+    result: ThreeWayResult
+    report_path: Path
+    company_name: str
+    summary: str = ""
+
+
+class ThreeWayComparer:
+    """SAP + e-invoice + dump reconciled in one report.
+
+    Each pair (SAP/e-invoice, SAP/dump, e-invoice/dump) is compared by the normal InvoiceComparer
+    (same rules: Valid filter, tax/discount columns, 65% Arabic name similarity, number
+    normalization...). The pair outcomes are then merged per invoice into one consolidated table.
+    """
+
+    def __init__(self, options: ComparisonOptions, progress: Callable[[str], None] = lambda _msg: None):
+        self.options = options
+        self.progress = progress
+        self.logs: list[LogEntry] = []
+
+    def _log(self, category: str, details: str) -> None:
+        self.logs.append(LogEntry(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), category, details))
+
+    def _key(self, invoice: object, fallback: str) -> str:
+        text = str(invoice or "").strip()
+        if not text:
+            return fallback
+        if self.options.normalize_invoice_numbers:
+            core = _core_invoice_number(text)
+            if core:
+                return core
+        return text.lower()
+
+    def compare(self, paths: dict, tx_types: dict, company_name: str = "شركة غير محددة", period: str = "") -> ThreeWayResult:
+        labels = {s: f"{s} ({tx_types.get(s) or 'غير محدد'})" for s in SOURCE_TYPES}
+        self._log("إصدار البرنامج", f"ميزان v{APP_VERSION} (آخر تحديث {LAST_UPDATE})")
+        self._log(
+            "بدء العملية",
+            "بدء المقارنة الثلاثية: " + "  🆚  ".join(f"[{labels[s]}]" for s in SOURCE_TYPES),
+        )
+        pair_results: dict[tuple[str, str], Optional[ComparisonResult]] = {}
+        errors: list[str] = []
+        for number, (a, b) in enumerate(THREE_WAY_PAIRS, start=1):
+            self.progress(f"المقارنة {number}/3: {SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}")
+            self._log("مقارنة ثنائية", f"({number}/3) {SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}")
+            comparer = InvoiceComparer(self.options, progress=self.progress)
+            try:
+                result = comparer.compare(
+                    paths[a], paths[b], labels[a], labels[b], tx_types.get(a, ""), tx_types.get(b, ""),
+                    company_name=company_name, period=period,
+                )
+                pair_results[(a, b)] = result
+            except ComparisonError as exc:
+                pair_results[(a, b)] = None
+                errors.append(f"{SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}: {exc}")
+                self._log("خطأ مقارنة ثنائية", f"{SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}: {str(exc).splitlines()[0]}")
+            seen_logs = {(e.category, e.details) for e in self.logs}
+            for entry in comparer.logs:
+                # every source is read by two pair comparisons: keep each identical log line once
+                if entry.category != "إصدار البرنامج" and (entry.category, entry.details) not in seen_logs:
+                    seen_logs.add((entry.category, entry.details))
+                    self.logs.append(entry)
+        if all(r is None for r in pair_results.values()):
+            raise ComparisonError("تعذرت المقارنة الثلاثية:\n" + "\n".join(errors))
+
+        self.progress("جاري دمج نتائج المصادر الثلاثة في تقرير واحد...")
+        rows, counts = self._merge(pair_results, labels)
+        stats = {}
+        for (a, b), res in pair_results.items():
+            if res is None:
+                continue
+            stats.setdefault(a, (res.total_rows_1, res.excluded_1, res.duplicates_1, res.unique_1))
+            stats.setdefault(b, (res.total_rows_2, res.excluded_2, res.duplicates_2, res.unique_2))
+        dates = [str(r.get("_date", "")) for r in rows if r.get("_date")]
+        resolved_period = normalize_period(period, dates)
+        self._log(
+            "ملخص المقارنة الثلاثية",
+            f"إجمالي الفواتير: {len(rows)} | مطابقة في الثلاثة: {counts[STATE_OK]} | "
+            f"بها اختلافات: {counts[STATE_DIFF]} | ناقصة في مصدر أو أكثر: {counts[STATE_MISSING]}",
+        )
+        return ThreeWayResult(
+            labels=labels, pair_results=pair_results, rows=rows, counts=counts, logs=self.logs,
+            company_name=company_name, detected_period=resolved_period, source_stats=stats,
+        )
+
+    def _merge(self, pair_results: dict, labels: dict) -> tuple[list, Counter]:
+        # 1) union keys of rows that a pair matched although their invoice numbers differ
+        parent: dict[str, str] = {}
+
+        def find(k: str) -> str:
+            parent.setdefault(k, k)
+            while parent[k] != k:
+                parent[k] = parent[parent[k]]
+                k = parent[k]
+            return k
+
+        unkeyed = Counter()
+
+        def key_of(row: dict, source: str) -> str:
+            fallback = ""
+            if not str(row.get(COL_INVOICE, "") or "").strip():
+                unkeyed[source] += 1
+                fallback = f"__{source}_{unkeyed[source]}"
+            return self._key(row.get(COL_INVOICE, ""), fallback)
+
+        events: list[tuple] = []
+        for pair_index, ((a, b), res) in enumerate(pair_results.items()):
+            if res is None:
+                continue
+            label_a = labels[a]
+            idx = 0
+            while idx < len(res.report_rows):
+                row, style = res.report_rows[idx], res.row_styles[idx]
+                if style.kind == "pair" and idx + 1 < len(res.report_rows):
+                    row_b = res.report_rows[idx + 1]
+                    ka, kb = key_of(row, a), key_of(row_b, b)
+                    find(ka), find(kb)
+                    parent[find(kb)] = find(ka)
+                    events.append(("pair", pair_index, a, b, ka, row, row_b, str(row.get(REPORT_NOTE_COL, "")), style.diff_columns))
+                    idx += 2
+                    continue
+                source = a if row.get(REPORT_SOURCE_COL) == label_a else b
+                k = key_of(row, source)
+                find(k)
+                if style.kind == "dup":
+                    events.append(("dup", pair_index, source, k))
+                else:
+                    events.append(("single", pair_index, a, b, source, k, row, str(row.get(REPORT_NOTE_COL, ""))))
+                idx += 1
+            for row in res.matched_rows:
+                k = key_of(row, a)
+                find(k)
+                events.append(("ok", pair_index, a, b, k, row))
+
+        presence: dict[str, dict] = defaultdict(dict)
+        pair_state: dict[str, dict] = defaultdict(dict)
+        dups: dict[str, set] = defaultdict(set)
+        for event in events:
+            kind = event[0]
+            if kind == "pair":
+                _k, pi, a, b, k, row_a, row_b, note, cols = event
+                root = find(k)
+                presence[root][a], presence[root][b] = row_a, row_b
+                text = note[len("اختلاف في: "):] if note.startswith("اختلاف في: ") else note
+                pair_state[root][pi] = (STATE_DIFF, text, cols)
+            elif kind == "single":
+                _k, pi, a, b, source, k, row, note = event
+                root = find(k)
+                presence[root][source] = row
+                pair_state[root][pi] = (STATE_MISSING, note, frozenset())
+            elif kind == "dup":
+                _k, _pi, source, k = event
+                dups[find(k)].add(source)
+            else:
+                _k, pi, a, b, k, row = event
+                root = find(k)
+                presence[root].setdefault(a, row)
+                presence[root].setdefault(b, row)
+                pair_state[root].setdefault(pi, (STATE_OK, "", frozenset()))
+
+        counts: Counter = Counter()
+        table: list[dict] = []
+
+        def sort_key(k: str):
+            return (0, int(k), "") if k.isdigit() else (1, 0, k)
+
+        pair_headers = [f"{SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}" for a, b in THREE_WAY_PAIRS]
+        for root in sorted(presence, key=sort_key):
+            have = presence[root]
+            order = [SOURCE_EINV, SOURCE_SAP, SOURCE_DUMP]
+            first = next((have[s] for s in order if s in have), {})
+            row_out: dict = {
+                "رقم الفاتورة": next((str(have[s].get(COL_INVOICE, "")) for s in order if s in have and have[s].get(COL_INVOICE)), ""),
+                COL_DATE: first.get(COL_DATE, ""),
+                COL_PARTY: first.get(COL_PARTY, ""),
+                "_date": first.get(COL_DATE, ""),
+            }
+            for s in SOURCE_TYPES:
+                row_out[f"رقم الفاتورة في {SHORT_SOURCE[s]}"] = str(have[s].get(COL_INVOICE, "")) if s in have else "غير موجودة"
+            for s in SOURCE_TYPES:
+                row_out[f"الإجمالي في {SHORT_SOURCE[s]}"] = have[s].get(COL_TOTAL, "") if s in have else ""
+            diff_pairs: list[str] = []
+            row_out["_pair_states"] = {}
+            row_out["_diff_cols"] = {}
+            for pi, ((a, b), header) in enumerate(zip(THREE_WAY_PAIRS, pair_headers)):
+                if a in have and b in have:
+                    state, text, cols = pair_state[root].get(pi, (STATE_NA, "", frozenset()))
+                    if state == STATE_OK:
+                        shown = "مطابق ✔"
+                    elif state == STATE_DIFF:
+                        shown = "اختلاف: " + text
+                        diff_pairs.append(header)
+                    else:
+                        shown = "غير مقارن"
+                        state = STATE_NA
+                    row_out["_diff_cols"][pi] = cols
+                else:
+                    missing_in = [SHORT_SOURCE[x] for x in (a, b) if x not in have]
+                    state, shown = STATE_MISSING, "— غير موجودة في " + " و".join(missing_in)
+                row_out[header] = shown
+                row_out["_pair_states"][header] = state
+            present = [s for s in SOURCE_TYPES if s in have]
+            if len(present) == 3:
+                if diff_pairs:
+                    overall_state, overall = STATE_DIFF, "موجودة في المصادر الثلاثة وبها اختلاف بين: " + " ، ".join(diff_pairs)
+                else:
+                    overall_state, overall = STATE_OK, "مطابقة في المصادر الثلاثة"
+            elif len(present) == 2:
+                missing_source = next(s for s in SOURCE_TYPES if s not in have)
+                pi = next(i for i, (a, b) in enumerate(THREE_WAY_PAIRS) if a in have and b in have)
+                state_two = pair_state[root].get(pi, (STATE_NA, "", frozenset()))[0]
+                relation = "متطابقة" if state_two == STATE_OK else "وبها اختلاف"
+                overall_state = STATE_MISSING
+                overall = f"موجودة في {SHORT_SOURCE[present[0]]} و{SHORT_SOURCE[present[1]]} ({relation}) وناقصة في {SHORT_SOURCE[missing_source]}"
+            else:
+                others = [SHORT_SOURCE[s] for s in SOURCE_TYPES if s not in have]
+                overall_state = STATE_MISSING
+                overall = f"موجودة في {SHORT_SOURCE[present[0]]} فقط — ناقصة في {' و'.join(others)}"
+            if dups.get(root):
+                overall += " | ⚠️ مكررة داخل: " + " ، ".join(SHORT_SOURCE[s] for s in SOURCE_TYPES if s in dups[root])
+            row_out["الحالة العامة"] = overall
+            row_out["_overall_state"] = overall_state
+            counts[overall_state] += 1
+            for s in SOURCE_TYPES:
+                counts[f"present_{s}"] += 1 if s in have else 0
+            table.append(row_out)
+        return table, counts
+
+
+def three_way_headers() -> list[str]:
+    return (
+        ["رقم الفاتورة", COL_DATE, COL_PARTY]
+        + [f"رقم الفاتورة في {SHORT_SOURCE[s]}" for s in SOURCE_TYPES]
+        + [f"الإجمالي في {SHORT_SOURCE[s]}" for s in SOURCE_TYPES]
+        + [f"{SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}" for a, b in THREE_WAY_PAIRS]
+        + ["الحالة العامة"]
+    )
+
+
+def _write_summary_rows(ws, summary: list, header_fill: str = "2F5597") -> None:
+    fills = {"info": "E9EDF4", "sep": "EDEDED", "ok": "C6EFCE", "warn": "FFEB9C", "bad": "FFC7CE", "money": "D9E1F2", "detail": "FFF2CC"}
+    ws.append(["البند الإحصائي والمالي", "القيمة / العدد"])
+    for row_number, (label, value, kind, number_format) in enumerate(summary, start=2):
+        label_cell = ws.cell(row=row_number, column=1, value=label)
+        value_cell = ws.cell(row=row_number, column=2, value=value)
+        for cell in (label_cell, value_cell):
+            cell.border = _BORDER
+            cell.font = Font(bold=True, size=11)
+        value_cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        if number_format:
+            value_cell.number_format = number_format
+        if kind in fills:
+            value_cell.fill = _fill(fills[kind])
+        if kind == "sep":
+            label_cell.fill = _fill(fills[kind])
+    _style_header(ws, header_fill, Font(color="FFFFFF", bold=True, size=12))
+    ws.column_dimensions["A"].width = 62
+    ws.column_dimensions["B"].width = 52
+    ws.sheet_view.rightToLeft = True
+
+
+def build_three_way_workbook(result: ThreeWayResult) -> Workbook:
+    workbook = Workbook()
+    ws = workbook.active
+    ws.title = SHEET_THREE
+    headers = three_way_headers()
+    state_fill = {STATE_OK: "C6EFCE", STATE_DIFF: "FFFF00", STATE_MISSING: "FFC7CE", STATE_NA: "EDEDED"}
+    pair_columns = {h: i for i, h in enumerate(headers) if "↔" in h}
+
+    def style_three(index: int, header: str, cell) -> None:
+        row = result.rows[index]
+        cell.font = _FONT_NORMAL
+        if header in pair_columns:
+            cell.fill = _fill(state_fill[row["_pair_states"].get(header, STATE_NA)])
+            cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+        elif header == "الحالة العامة":
+            cell.fill = _fill(state_fill[row["_overall_state"]])
+            cell.font = _FONT_BOLD
+            cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+        elif header.startswith("رقم الفاتورة في") and cell.value == "غير موجودة":
+            cell.fill = _fill("FFC7CE")
+
+    _write_table(ws, headers, result.rows, style_three)
+    for letter_index, header in enumerate(headers, start=1):
+        if "↔" in header or header == "الحالة العامة":
+            ws.column_dimensions[get_column_letter(letter_index)].width = 58
+    _style_header(ws, "D9D9D9", Font(color="000000", bold=True))
+
+    # summary
+    sw = workbook.create_sheet(SHEET_THREE_SUMMARY)
+    labels = result.labels
+    summary: list = [
+        ("المصادر الثلاثة في هذا التقرير", "  🆚  ".join(labels[s] for s in SOURCE_TYPES), "info", ""),
+        ("الشهر والسنة", result.detected_period, "info", ""),
+    ]
+    for s in SOURCE_TYPES:
+        raw, excluded, dup, unique = result.source_stats.get(s, (0, 0, 0, 0))
+        summary += [
+            (f"إجمالي السطور الخام في [{SHORT_SOURCE[s]}]", raw, "", ""),
+            (f"فواتير مستبعدة (غير Valid) في [{SHORT_SOURCE[s]}]", excluded, "info", ""),
+            (f"عدد الفواتير المكررة حرفياً داخل [{SHORT_SOURCE[s]}]", dup, "warn", ""),
+            (f"صافي الفواتير الفريدة في [{SHORT_SOURCE[s]}]", unique, "", ""),
+        ]
+    summary += [
+        ("إجمالي الفواتير المختلفة عبر المصادر الثلاثة", result.total_invoices, "info", ""),
+        ("✅ مطابقة تماماً في المصادر الثلاثة", result.counts[STATE_OK], "ok", ""),
+        ("⚠️ موجودة في الثلاثة وبها اختلافات", result.counts[STATE_DIFF], "warn", ""),
+        ("❌ ناقصة في مصدر واحد أو أكثر", result.counts[STATE_MISSING], "bad", ""),
+    ]
+    for s in SOURCE_TYPES:
+        summary.append((f"فواتير موجودة في [{SHORT_SOURCE[s]}]", result.counts[f"present_{s}"], "", ""))
+    summary.append(("--- نتيجة كل مقارنة ثنائية ---", "---", "sep", ""))
+    for (a, b), res in result.pair_results.items():
+        title = f"{SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]}"
+        if res is None:
+            summary.append((f"{title}", "تعذرت المقارنة (لا أعمدة مشتركة)", "bad", ""))
+            continue
+        summary.append((
+            title,
+            f"متطابقة {res.matched_count} | مختلفة {res.modified_count} | "
+            f"فقط في {SHORT_SOURCE[a]}: {res.only_1_count} | فقط في {SHORT_SOURCE[b]}: {res.only_2_count}",
+            "info", "",
+        ))
+        summary.append((f"الأعمدة المقارنة ({title})", " ، ".join(res.compared_columns), "info", ""))
+    _write_summary_rows(sw, summary)
+
+    # pair detail sheets (same layout and colours as the two-file report)
+    for (a, b), res in result.pair_results.items():
+        if res is None:
+            continue
+        pws = workbook.create_sheet(f"تفاصيل ({SHORT_SOURCE[a]} ↔ {SHORT_SOURCE[b]})")
+        pair_headers = res.columns + [REPORT_SOURCE_COL, REPORT_NOTE_COL]
+        pair_colors = ("D9E1F2", "FFFFFF")
+
+        def style_pair(index: int, header: str, cell, res=res, pair_colors=pair_colors) -> None:
+            style = res.row_styles[index]
+            if header in style.diff_columns:
+                cell.fill, cell.font = _fill("FFFF00"), _FONT_BOLD
+            elif style.kind == "dup":
+                cell.fill, cell.font = _fill("FCE4D6"), _FONT_BOLD
+            else:
+                cell.fill, cell.font = _fill(pair_colors[(style.group_id - 1) % 2]), _FONT_NORMAL
+
+        _write_table(pws, pair_headers, res.report_rows, style_pair)
+        _style_header(pws, "D9D9D9", Font(color="000000", bold=True))
+
+    _populate_log_sheet(workbook.create_sheet(SHEET_LOG), result.logs)
+    return workbook
 
 
 def plan_comparisons(selected_types: list[str]) -> list[tuple[str, str]]:

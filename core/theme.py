@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """Shared palette: (light, dark) pairs understood by customtkinter."""
 
+from version import APP_VERSION, LAST_UPDATE as APP_UPDATED  # single source: version.py
+
 APP_NAME_AR = "ميزان"
 APP_NAME_EN = "Mizan"
 APP_SUBTITLE = "منصة المراجعة والتدقيق المحاسبي المتكاملة"
-APP_VERSION = "1.0.0"
-APP_UPDATED = "2026-12-11"
 DEVELOPER = "mostafaadel"
 
 C_BG = ("#F4F6F8", "#16191D")

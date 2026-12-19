@@ -226,6 +226,7 @@ def collect_pdf_paths(entries) -> list[str]:
 
 UNDO_FILE = "renamer_undo.json"
 UNDO_MAX_BATCHES = 20
+_undo_lock = threading.Lock()  # manual renames and zip auto-renames can finish at the same time
 
 
 def rename_batch(items: list[dict], progress: Callable[[int, int], None]) -> tuple[list[dict], list[str]]:
@@ -271,12 +272,13 @@ def _load_undo() -> list[list[dict]]:
 def _push_undo(records: list[dict]) -> None:
     if not records:
         return
-    batches = _load_undo()
-    batches.append([{"old": r["old"], "new": r["new"]} for r in records])
-    try:
-        _undo_path().write_text(json.dumps(batches[-UNDO_MAX_BATCHES:], ensure_ascii=False), encoding="utf-8")
-    except OSError as exc:
-        log.warning("Could not save undo log: %s", exc)
+    with _undo_lock:
+        batches = _load_undo()
+        batches.append([{"old": r["old"], "new": r["new"]} for r in records])
+        try:
+            _undo_path().write_text(json.dumps(batches[-UNDO_MAX_BATCHES:], ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            log.warning("Could not save undo log: %s", exc)
 
 
 def has_undo() -> bool:
@@ -284,25 +286,28 @@ def has_undo() -> bool:
 
 
 def undo_last_batch() -> tuple[int, list[str]]:
-    batches = _load_undo()
-    if not batches:
-        return 0, []
-    batch = batches.pop()
-    restored, errors = 0, []
-    for rec in reversed(batch):
+    with _undo_lock:
+        batches = _load_undo()
+        if not batches:
+            return 0, []
+        batch = batches.pop()
+        restored, errors = 0, []
+        for rec in reversed(batch):
+            try:
+                if os.path.exists(rec["new"]) and not os.path.exists(rec["old"]):
+                    os.rename(rec["new"], rec["old"])
+                    restored += 1
+                else:
+                    errors.append(os.path.basename(rec["new"]))
+            except OSError as exc:
+                errors.append(f"{os.path.basename(rec['new'])}: {exc}")
         try:
-            if os.path.exists(rec["new"]) and not os.path.exists(rec["old"]):
-                os.rename(rec["new"], rec["old"])
-                restored += 1
-            else:
-                errors.append(os.path.basename(rec["new"]))
-        except OSError as exc:
-            errors.append(f"{os.path.basename(rec['new'])}: {exc}")
-    try:
-        _undo_path().write_text(json.dumps(batches, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
-    return restored, errors
+            _undo_path().write_text(json.dumps(batches, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+        return restored, errors
+
+
 
 
 # ----------------------------------------------------------------------------- context menu
