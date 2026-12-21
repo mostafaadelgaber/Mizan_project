@@ -6,5 +6,5 @@ renamer log panel. Do not edit by hand: run `python bump_version.py patch|minor|
 (see VERSIONING.md; `--install-hook` makes git bump the patch number on every commit).
 """
 
-APP_VERSION = "1.6"
+APP_VERSION = "1.6.1"
 LAST_UPDATE = "2026-12-21"

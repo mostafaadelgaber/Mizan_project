@@ -20,7 +20,19 @@ except Exception as exc:  # ImportError, or a backend error on unsupported deskt
 
 
 def build_icon_image(size: int = 64):
-    """Balance-scale glyph on a teal rounded square."""
+    """Icon.ico (largest frame) when available, otherwise a balance-scale glyph on a teal square."""
+    try:
+        import os
+        from core.paths import resource_path
+        ico = resource_path("Icon.ico")
+        if os.path.exists(ico):
+            with Image.open(ico) as source:
+                frames = source.ico.sizes() if hasattr(source, "ico") else []
+                if frames:
+                    source.size = max(frames)
+                return source.convert("RGBA").resize((size, size), Image.LANCZOS)
+    except Exception as exc:
+        log.debug("Icon.ico not used for the tray: %s", exc)
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle((2, 2, size - 3, size - 3), radius=size // 5, fill=(31, 138, 138, 255))

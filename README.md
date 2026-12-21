@@ -32,3 +32,5 @@ Version: see version.py (currently shown in the window title and the footer). Af
 
 Tests: `python -m unittest discover -s tests -v` (purchase-invoice matching: similar numbers, leading zeros,
 missing/duplicate invoices, name and tax-id differences, formatting differences, row order, gaps in the middle).
+
+Build the exe (Windows): double-click `build_exe.bat` (uses `Mizan.spec` and `Icon.ico`) -> `dist\Mizan.exe`.

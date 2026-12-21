@@ -3,6 +3,7 @@
 
 import logging
 import logging.handlers
+import sys
 
 from core.paths import app_data_dir
 
@@ -17,9 +18,10 @@ def setup_logging() -> None:
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root.addHandler(console)
+    if sys.stderr is not None:  # a windowed exe (no console) has no stderr
+        console = logging.StreamHandler()
+        console.setFormatter(fmt)
+        root.addHandler(console)
     try:
         file_handler = logging.handlers.RotatingFileHandler(
             app_data_dir() / "mizan.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")

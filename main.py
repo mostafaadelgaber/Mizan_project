@@ -22,7 +22,7 @@ import customtkinter as ctk
 
 from core import theme
 from core.log import get_logger, setup_logging
-from core.paths import app_data_dir
+from core.paths import app_data_dir, resource_path
 from core.single_instance import SingleInstance, send_to_primary
 from core.toast import Toast
 from core.tray import Tray, build_icon_image
@@ -240,6 +240,14 @@ class MizanApp(ctk.CTk):
 
     # ------------------------------------------------------------------ window state / tray
     def _set_icon(self) -> None:
+        """Window/taskbar icon: Icon.ico when present (also inside the built exe), else a drawn fallback."""
+        ico = resource_path("Icon.ico")
+        if sys.platform == "win32" and os.path.exists(ico):
+            try:
+                self.iconbitmap(ico)
+                return
+            except tk.TclError as exc:
+                log.debug("Icon.ico could not be applied: %s", exc)
         try:
             from PIL import ImageTk
             self._icon_photo = ImageTk.PhotoImage(build_icon_image(64))
