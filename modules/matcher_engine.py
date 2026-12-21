@@ -93,6 +93,13 @@ COMPARABLE_COLUMNS = [
 
 REPORT_SOURCE_COL = "المصدر"
 REPORT_NOTE_COL = "شرح الحالة والاختلاف"
+PURCHASE_LINK_ID_COL = "رقم الربط"
+PURCHASE_INVOICE_RESULT_COL = "نتيجة مطابقة رقم الفاتورة"
+PURCHASE_NAME_RESULT_COL = "نتيجة مطابقة اسم البائع والمورد"
+PURCHASE_TAX_RESULT_COL = "نتيجة مطابقة الرقم الضريبي"
+PURCHASE_DIFF_TYPE_COL = "نوع الاختلاف"
+PURCHASE_BASIS_COL = "أساس الربط"
+PURCHASE_SOURCES_COL = "مصدر كل قيمة"
 
 SHEET_DETAILS = "تفاصيل الاختلافات والتكرار"
 SHEET_SUMMARY = "ملخص الإحصائيات"
@@ -177,7 +184,9 @@ SAP_COLUMN_MAP = {
     "رقم الفاتورة": COL_INVOICE,
     "تاريخ الفاتورة": COL_DATE,
     "اسم العميل": COL_PARTY,
+    "اسم المورد": COL_PARTY,
     "رقم التسجيل الضريبي للعميل": COL_TAX_ID,
+    "رقم التسجيل الضريبي للمورد": COL_TAX_ID,
     "المبلغ الصافي": COL_NET,
     "قيمة الضريبة": COL_VAT,
     "إجمالي": COL_TOTAL,
@@ -191,7 +200,7 @@ SAP_COLUMN_MAP = {
 }
 
 SAP_META_COLUMNS = {
-    "نوع الضريبة", "نوع سلع الجدول", "رقم الملف الضريبي للعميل", "العنوان",
+    "نوع الضريبة", "نوع سلع الجدول", "رقم الملف الضريبي للعميل", "رقم الملف الضريبي للمورد", "العنوان",
     "الرقم القومي", "رقم الموبيل", "كود المنتج", "نوع البيان", "نوع السلعة",
     "وحدة قياس المنتج", "سعر الوحدة", "فئة الضريبة", "كمية المنتج",
     "المبلغ الإجمالي", "قيمة الخصم",
@@ -533,6 +542,70 @@ def _core_invoice_number(value: object) -> str:
     text = normalize_invoice_id(value)
     match = re.search(r"(\d+)\s*$", text)
     return (match.group(1).lstrip("0") or "0") if match else ""
+
+
+PURCHASE_TEXT = "شراء"
+_ALNUM_STRIP_RE = re.compile(r"[^0-9A-Za-z\u0600-\u06FF]")
+PURCHASE_NEAR_DAYS = 3        # "same date" tolerance used as supporting evidence only
+PURCHASE_AMBIGUITY_GAP = 5    # best and runner-up closer than this => no automatic link
+LINK_KIND_LABELS = {
+    "exact": "تطابق حرفي",
+    "format": "تطابق بعد توحيد الرموز والمسافات",
+    "numeric_core": "تطابق بالرقم الجوهري في نهاية الرقم",
+    "digits": "تطابق بتجميع الأرقام",
+    "suffix": "تشابه جزئي في الأرقام (لا يكفي وحده)",
+    "": "لا يوجد تطابق في رقم الفاتورة",
+}
+STRONG_LINK_KINDS = ("exact", "format", "numeric_core", "digits")
+
+
+def _alnum_id(value: object) -> str:
+    return _ALNUM_STRIP_RE.sub("", normalize_invoice_id(value)).lower()
+
+
+def _digits_only(value: object) -> str:
+    return re.sub(r"\D", "", normalize_invoice_id(value))
+
+
+def invoice_link_kind(a: object, b: object) -> str:
+    """How two invoice ids relate. Invoice ids are text identifiers: nothing here uses
+    numeric conversion, leading zeros are kept in the display and only dropped inside the core test.
+
+    exact / format / numeric_core / digits are strong evidence; suffix is weak; '' means no relation.
+    """
+    text_a, text_b = normalize_invoice_id(a), normalize_invoice_id(b)
+    if not text_a or not text_b:
+        return ""
+    if text_a == text_b:
+        return "exact"
+    na, nb = _alnum_id(text_a), _alnum_id(text_b)
+    if na and na == nb:
+        return "format"
+    for plain, other in ((na, nb), (nb, na)):
+        if plain.isdigit():  # one side is only a number: it must equal the number at the end of the other
+            tail = re.search(r"(\d+)$", other)
+            if tail and other != plain:
+                core = tail.group(1).lstrip("0") or "0"
+                if len(core) >= 2 and core == (plain.lstrip("0") or "0"):
+                    return "numeric_core"
+    da, db = _digits_only(text_a), _digits_only(text_b)
+    if len(da) >= 5 and da == db:
+        return "digits"
+    short, long_ = sorted((da, db), key=len)
+    if len(short) >= 6 and long_.endswith(short):
+        return "suffix"
+    return ""
+
+
+def _tax_digits(value: object) -> str:
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _date_gap_days(a: object, b: object) -> Optional[int]:
+    try:
+        return abs((date.fromisoformat(str(a)[:10]) - date.fromisoformat(str(b)[:10])).days)
+    except ValueError:
+        return None
 
 
 def _literal_invoice_id(value: object) -> str:
@@ -1057,6 +1130,9 @@ class ComparisonResult:
     filled_party_rows_2: int = 0
     normalized_invoice_matches: int = 0
     exclude_total_rows_on: bool = False
+    purchase_mode: bool = False
+    extra_columns: list[str] = field(default_factory=list)
+    ambiguous_links: int = 0
 
     @property
     def matched_count(self) -> int:
@@ -1101,10 +1177,13 @@ class CellComparator:
     def __init__(self, options: ComparisonOptions):
         self.options = options
         self.receipt_mode = False  # electronic receipts: retail buyers have no tax id
+        self.purchase_mode = False  # purchases: invoice ids relate by invoice_link_kind (stricter than the core test)
 
     def equal(self, column: str, a: str, b: str) -> bool:
         if a == b:
             return True
+        if column == COL_INVOICE and self.purchase_mode and a and b:
+            return self.options.normalize_invoice_numbers and invoice_link_kind(a, b) in STRONG_LINK_KINDS
         if column == COL_INVOICE and self.options.normalize_invoice_numbers and a and b:
             core = _core_invoice_number(a)
             if core and core == _core_invoice_number(b):
@@ -1284,6 +1363,7 @@ class InvoiceComparer:
                 "_currency": currency,
                 "_items": [item_name] if item_name else [],
                 "_line_count": 1,
+                "_src_row": idx,
                 "_raw_signature": (
                     inv_no, inv_date, party, tax_id, format_decimal(net_val),
                     format_decimal(wht_val), format_decimal(inv_disc_val),
@@ -1419,6 +1499,7 @@ class InvoiceComparer:
             "_currency": rec["_currency"],
             "_items": rec["_items"],
             "_line_count": rec["_line_count"],
+            "_src_row": rec.get("_src_row", ""),
         }
 
     def _resolve_columns(self, src_1: LoadedSource, src_2: LoadedSource) -> tuple[list[str], list[str], list[str]]:
@@ -1476,6 +1557,8 @@ class InvoiceComparer:
         self.cancelled_receipts = {}
         receipt_mode = self._is_receipt_source(src_1) or self._is_receipt_source(src_2)
         self.comparator.receipt_mode = receipt_mode
+        purchase_mode = PURCHASE_TEXT in (tx_type_1 or "") and PURCHASE_TEXT in (tx_type_2 or "")
+        self.comparator.purchase_mode = purchase_mode
         columns, ignored, missing = self._resolve_columns(src_1, src_2)
         self._log("الأعمدة المقارَنة", ", ".join(columns))
         if ignored:
@@ -1533,8 +1616,11 @@ class InvoiceComparer:
             filled_party_rows_1=src_1.filled_party_rows,
             filled_party_rows_2=src_2.filled_party_rows,
             exclude_total_rows_on=self.options.exclude_total_rows,
+            purchase_mode=purchase_mode,
         )
         normalized_pairs: list[tuple[str, str]] = []
+        if purchase_mode:
+            self._log_purchase_mode(label_1, label_2, rows_1, rows_2, columns)
 
         self._log_status_and_currency(label_1, rows_1, is_einv=self._is_einvoice_source(src_1))
         self._log_status_and_currency(label_2, rows_2, is_einv=self._is_einvoice_source(src_2))
@@ -1592,7 +1678,7 @@ class InvoiceComparer:
             unmatched_1 = still_unmatched
 
         # --- Stage 1c: second pass, match by the core invoice number (option) ---
-        if self.options.normalize_invoice_numbers and invoice_col and unmatched_1:
+        if self.options.normalize_invoice_numbers and invoice_col and unmatched_1 and not purchase_mode:
             self.progress("جاري مطابقة الفواتير بعد توحيد صيغة أرقامها (الرقم الجوهري)...")
             core_2: dict[str, list[int]] = defaultdict(list)
             for j, row in enumerate(rows_2):
@@ -1644,6 +1730,16 @@ class InvoiceComparer:
                 if core:
                     core_index_2[core].append(j)
 
+        purchase_links: dict[int, tuple[int, dict]] = {}
+        ambiguous_1: dict[int, str] = {}
+        ambiguous_2: dict[int, str] = {}
+        if purchase_mode:
+            self.progress("جاري ربط فواتير الشراء بالمفتاح المركب (المورد + الرقم + المبالغ + التاريخ)...")
+            purchase_links, ambiguous_1, ambiguous_2 = self._link_purchase_invoices(
+                rows_1, rows_2, unmatched_1, remaining_2, label_1, label_2,
+            )
+            result.ambiguous_links = len(ambiguous_1)
+
         min_score = min(MIN_PAIR_SCORE, float(len(columns)))
         pairs: list[tuple] = []
         paired_2: set[int] = set()
@@ -1651,16 +1747,22 @@ class InvoiceComparer:
 
         for i in unmatched_1:
             row_1 = rows_1[i]
-            candidates: set[int] = set()
-            for column in columns:
+            if purchase_mode:
+                link = purchase_links.get(i)
+                best_j, best_score = (link[0], 99.0) if link else (None, 0.0)
+                core_1 = ""
+                candidates = set()
+            else:
+                candidates = set()
+            for column in ([] if purchase_mode else columns):
                 value = row_1.get(column, "")
                 if value and value != "0":
                     candidates.update(value_index.get(index_key(column, value), ()))
-            core_1 = _core_invoice_number(row_1.get(COL_INVOICE, "")) if core_index_2 else ""
-            if core_1:
-                candidates.update(core_index_2.get(core_1, ()))
-
-            best_j, best_score = None, 0.0
+            if not purchase_mode:
+                core_1 = _core_invoice_number(row_1.get(COL_INVOICE, "")) if core_index_2 else ""
+                if core_1:
+                    candidates.update(core_index_2.get(core_1, ()))
+                best_j, best_score = None, 0.0
             for j in sorted(candidates):
                 if j in paired_2:
                     continue
@@ -1682,7 +1784,12 @@ class InvoiceComparer:
                 diff_columns = [c for c in columns if not self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, ""))]
                 invoice_1, invoice_2 = row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, "")
                 normalized_note = ""
-                if core_1 and invoice_1 != invoice_2 and core_1 == _core_invoice_number(invoice_2):
+                if purchase_mode:
+                    kind = invoice_link_kind(invoice_1, invoice_2)
+                    if invoice_1 != invoice_2 and kind in STRONG_LINK_KINDS and self.options.normalize_invoice_numbers:
+                        normalized_pairs.append((invoice_1, invoice_2))
+                        normalized_note = f"تمت مطابقة رقمي الفاتورة بعد توحيد الصيغة: «{invoice_1}» ≈ «{invoice_2}»"
+                elif core_1 and invoice_1 != invoice_2 and core_1 == _core_invoice_number(invoice_2):
                     normalized_pairs.append((invoice_1, invoice_2))
                     normalized_note = f"تمت مطابقة رقمي الفاتورة بعد توحيد الصيغة: «{invoice_1}» ≈ «{invoice_2}»"
                 if not diff_columns:
@@ -1725,6 +1832,8 @@ class InvoiceComparer:
             else:
                 extra_notes = self._build_context_notes(row_1, None)
                 note_text = f"موجودة في [{label_1}] فقط — لا يوجد ما يماثلها في [{label_2}]"
+                if i in ambiguous_1:
+                    note_text += f" | ⚠️ {ambiguous_1[i]}"
                 if extra_notes:
                     note_text += f" ({' ؛ '.join(extra_notes)})"
                 tot_val = float(to_decimal(row_1.get(COL_TOTAL, 0)))
@@ -1737,6 +1846,8 @@ class InvoiceComparer:
                 row_2 = rows_2[j]
                 extra_notes = self._build_context_notes(None, row_2)
                 note_text = f"موجودة في [{label_2}] فقط — لا يوجد ما يماثلها في [{label_1}]"
+                if j in ambiguous_2:
+                    note_text += f" | ⚠️ {ambiguous_2[j]}"
                 if extra_notes:
                     note_text += f" ({' ؛ '.join(extra_notes)})"
                 tot_val = float(to_decimal(row_2.get(COL_TOTAL, 0)))
@@ -1745,13 +1856,23 @@ class InvoiceComparer:
         # --- Build report rows & structured difference items ---
         self.progress("جاري تجهيز صفوف التقرير...")
         group_id = 0
+        name_1, name_2 = src_1.path.name, src_2.path.name
+        if purchase_mode:
+            result.extra_columns = self._purchase_headers(label_1, label_2)[0]
+
+        def extras_for(pair_no: int, first: Optional[dict], second: Optional[dict], diff_cols=None, note_text: str = "") -> dict:
+            if not purchase_mode:
+                return {}
+            return self._purchase_extras(pair_no, first, second, label_1, label_2, name_1, name_2, diff_cols, note_text)
+
         for kind, row_1, row_2, note, diff_columns, diff_val in pairs:
             group_id += 1
             if kind == "paired":
                 result.modified_count += 1
-                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note})
+                pair_extras = extras_for(group_id, row_1, row_2, diff_columns)
+                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note, **pair_extras})
                 result.row_styles.append(RowStyle("pair", group_id, frozenset(diff_columns)))
-                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: "⬆️ مقارنة بالصف أعلاه"})
+                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: "⬆️ مقارنة بالصف أعلاه", **pair_extras})
                 result.row_styles.append(RowStyle("pair", group_id, frozenset(diff_columns)))
                 diff_type = "اختلاف بيانات/مبالغ (" + "، ".join(diff_columns) + ")"
                 result.difference_items.append(self._make_diff_item(
@@ -1760,7 +1881,7 @@ class InvoiceComparer:
                 ))
             elif kind == "only_1":
                 result.only_1_count += 1
-                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note})
+                result.report_rows.append({**row_1, REPORT_SOURCE_COL: label_1, REPORT_NOTE_COL: note, **extras_for(group_id, row_1, None, None, note)})
                 result.row_styles.append(RowStyle("single", group_id))
                 result.difference_items.append(self._make_diff_item(
                     resolved_period, company_name, tx_type_1,
@@ -1768,7 +1889,7 @@ class InvoiceComparer:
                 ))
             else:
                 result.only_2_count += 1
-                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: note})
+                result.report_rows.append({**row_2, REPORT_SOURCE_COL: label_2, REPORT_NOTE_COL: note, **extras_for(group_id, None, row_2, None, note)})
                 result.row_styles.append(RowStyle("single", group_id))
                 result.difference_items.append(self._make_diff_item(
                     resolved_period, company_name, tx_type_2,
@@ -1779,10 +1900,12 @@ class InvoiceComparer:
             for row in dup_rows:
                 group_id += 1
                 note_dup = f"⚠️ فاتورة مكررة داخل [{label}]"
+                is_first = label == label_1
                 result.report_rows.append({
                     **row,
                     REPORT_SOURCE_COL: label,
                     REPORT_NOTE_COL: note_dup,
+                    **extras_for(group_id, row if is_first else None, None if is_first else row, None, note_dup),
                 })
                 result.row_styles.append(RowStyle("dup", group_id))
                 result.difference_items.append(self._make_diff_item(
@@ -1839,6 +1962,264 @@ class InvoiceComparer:
             note=note,
             signature=sig,
         )
+
+    # ------------------------------------------------------------------ purchases: composite-key linking
+    def _log_purchase_mode(self, label_1: str, label_2: str, rows_1: list[dict], rows_2: list[dict], columns: list[str]) -> None:
+        self._log(
+            "وضع مقارنة المشتريات",
+            "الربط بالمفتاح المركب: المورد (الرقم الضريبي) + رقم الفاتورة (كمعرّف نصي) + المبالغ + التاريخ، "
+            "ولا يعتمد على ترتيب الصفوف. التشابه النصي يُستخدم لأسماء الموردين فقط ولا يُثبت تطابق رقم الفاتورة.",
+        )
+        for column, title in ((COL_PARTY, "اسم البائع/المورد"), (COL_TAX_ID, "الرقم الضريبي للبائع/المورد")):
+            if column not in columns:
+                self._log("تحذير مشتريات", f"عمود {title} غير موجود في أحد الملفين، لذلك لن تتم مقارنته")
+        for label, rows in ((label_1, rows_1), (label_2, rows_2)):
+            counts = Counter(r.get(COL_INVOICE, "") for r in rows if r.get(COL_INVOICE))
+            repeated = {number: count for number, count in counts.items() if count > 1}
+            if repeated:
+                self._log(
+                    "تكرار رقم فاتورة داخل المصدر",
+                    f"[{label}] {len(repeated)} رقم فاتورة يتكرر في سجلات مختلفة (موردون/تواريخ مختلفة): "
+                    + " ، ".join(f"{n} ×{c}" for n, c in list(repeated.items())[:30]),
+                )
+
+    def _purchase_evidence(self, row_1: dict, row_2: dict) -> Optional[dict]:
+        """Evidence that two purchase rows are the same invoice; None when it is not enough to link them."""
+        kind = invoice_link_kind(row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, ""))
+        money = 0
+        for column in (COL_TOTAL, COL_NET, COL_VAT):
+            v1, v2 = row_1.get(column, ""), row_2.get(column, "")
+            if v1 not in ("", "0") and v2 not in ("", "0") and self.comparator.equal(column, v1, v2):
+                money += 1
+        gap = _date_gap_days(row_1.get(COL_DATE, ""), row_2.get(COL_DATE, ""))
+        near = gap is not None and gap <= PURCHASE_NEAR_DAYS
+        t1, t2 = _tax_digits(row_1.get(COL_TAX_ID, "")).strip("0"), _tax_digits(row_2.get(COL_TAX_ID, "")).strip("0")
+        tax = "unknown" if not (t1 and t2) else ("equal" if t1 == t2 else "different")
+        n1, n2 = row_1.get(COL_PARTY, ""), row_2.get(COL_PARTY, "")
+        name_ok = bool(n1 and n2 and party_similarity_ratio(n1, n2) >= self.options.party_similarity_threshold)
+
+        if kind in STRONG_LINK_KINDS and self.options.normalize_invoice_numbers or kind == "exact":
+            accept = money >= 1 or (gap is not None and gap <= 5) or tax == "equal"
+            if tax == "different" and money == 0:
+                accept = False
+        elif kind == "suffix" and self.options.normalize_invoice_numbers:
+            accept = money >= 2 or (money >= 1 and near and tax == "equal")
+        else:
+            accept = (money >= 2 and near and (tax != "different" or name_ok)) or (money == 3 and gap is None and tax == "equal")
+        if not accept:
+            return None
+        level = {"exact": 4, "format": 4, "numeric_core": 3, "digits": 3, "suffix": 2}.get(kind, 0)
+        if level == 4 and tax == "different" and not name_ok and money == 0:
+            return None
+        score = (
+            level * 100 + money * 20
+            + {"equal": 15, "unknown": 0, "different": -30}[tax]
+            + (10 - min(gap, 10) if gap is not None else 0)
+            + (5 if name_ok else 0)
+        )
+        return {"kind": kind, "money": money, "gap": gap, "tax": tax, "name_ok": name_ok, "score": score}
+
+    def _link_purchase_invoices(
+        self, rows_1: list[dict], rows_2: list[dict], idx_1: list[int], idx_2: list[int],
+        label_1: str, label_2: str,
+    ) -> tuple[dict[int, tuple[int, dict]], dict[int, str], dict[int, str]]:
+        """One-to-one assignment by score (best pairs first), independent of row order.
+
+        A pair is linked only when its best score clearly beats every rival of both rows;
+        otherwise both rows stay unlinked and are listed for manual review (no guessing).
+        """
+        by_money: dict[tuple, list[int]] = defaultdict(list)
+        by_tail: dict[str, list[int]] = defaultdict(list)
+        by_tax: dict[str, list[int]] = defaultdict(list)
+
+        def money_keys(row: dict):
+            for column in (COL_TOTAL, COL_NET, COL_VAT):
+                value = row.get(column, "")
+                if value not in ("", "0"):
+                    base = int(float(parse_decimal(value) or 0))
+                    for bucket in (base - 1, base, base + 1):
+                        yield (column, bucket)
+
+        def tail_keys(row: dict):
+            digits = _digits_only(row.get(COL_INVOICE, ""))
+            if len(digits) >= 2:
+                yield digits[-3:]
+
+        for j in idx_2:
+            for key in money_keys(rows_2[j]):
+                by_money[key].append(j)
+            for key in tail_keys(rows_2[j]):
+                by_tail[key].append(j)
+            tax = _tax_digits(rows_2[j].get(COL_TAX_ID, "")).strip("0")
+            if tax:
+                by_tax[tax].append(j)
+
+        candidates: list[tuple[float, int, int, dict]] = []
+        for i in idx_1:
+            row_1 = rows_1[i]
+            pool: set[int] = set()
+            for column in (COL_TOTAL, COL_NET, COL_VAT):
+                value = row_1.get(column, "")
+                if value not in ("", "0"):
+                    pool.update(by_money.get((column, int(float(parse_decimal(value) or 0))), ()))
+            for key in tail_keys(row_1):
+                pool.update(by_tail.get(key, ()))
+            for j in pool:
+                evidence = self._purchase_evidence(row_1, rows_2[j])
+                if evidence:
+                    candidates.append((evidence["score"], i, j, evidence))
+
+        per_1: dict[int, list[tuple[float, int]]] = defaultdict(list)
+        per_2: dict[int, list[tuple[float, int]]] = defaultdict(list)
+        for score, i, j, _ev in candidates:
+            per_1[i].append((score, j))
+            per_2[j].append((score, i))
+
+        links: dict[int, tuple[int, dict]] = {}
+        ambiguous_1: dict[int, str] = {}
+        ambiguous_2: dict[int, str] = {}
+        done_1: set[int] = set()
+        done_2: set[int] = set()
+        for score, i, j, evidence in sorted(candidates, key=lambda item: (-item[0], item[1], item[2])):
+            if i in done_1 or j in done_2:
+                continue
+            rivals = [sc for sc, jj in per_1[i] if jj != j and jj not in done_2]
+            rivals += [sc for sc, ii in per_2[j] if ii != i and ii not in done_1]
+            if rivals and max(rivals) >= score - PURCHASE_AMBIGUITY_GAP:
+                reason = "يوجد أكثر من فاتورة محتملة المقابلة بنفس القوة، لم يتم الربط تلقائياً لتفادي الربط الخاطئ (راجع LOG)"
+                ambiguous_1[i] = reason
+                ambiguous_2[j] = reason
+                done_1.add(i)
+                done_2.add(j)
+                self._log(
+                    "ربط ملتبس يحتاج مراجعة يدوية",
+                    f"[{label_1}] «{rows_1[i].get(COL_INVOICE, '')}» ↔ [{label_2}] «{rows_2[j].get(COL_INVOICE, '')}» "
+                    f"| درجة الربط {score:.0f} ومنافس قريب {max(rivals):.0f} | المورد: «{rows_1[i].get(COL_PARTY, '')}» "
+                    f"| الإجمالي: {rows_1[i].get(COL_TOTAL, '')}",
+                )
+                continue
+            links[i] = (j, evidence)
+            done_1.add(i)
+            done_2.add(j)
+        # report every link that is not backed by a matching invoice number (needs a human look)
+        weak = [(i, j, ev) for i, (j, ev) in links.items() if ev["kind"] not in STRONG_LINK_KINDS]
+        for i, j, ev in weak[:100]:
+            self._log(
+                "ربط بدون تطابق رقم الفاتورة",
+                f"[{label_1}] «{rows_1[i].get(COL_INVOICE, '')}» ↔ [{label_2}] «{rows_2[j].get(COL_INVOICE, '')}» "
+                f"| {LINK_KIND_LABELS[ev['kind']]} | تطابق مبالغ: {ev['money']}/3 | فرق التاريخ: "
+                f"{'غير معروف' if ev['gap'] is None else str(ev['gap']) + ' يوم'} | الرقم الضريبي: "
+                f"{ {'equal': 'متطابق', 'different': 'مختلف', 'unknown': 'غير متاح'}[ev['tax']] }",
+            )
+        if len(weak) > 100:
+            self._log("ربط بدون تطابق رقم الفاتورة", f"تم عرض أول 100 حالة فقط من أصل {len(weak)}")
+        return links, ambiguous_1, ambiguous_2
+
+    # ------------------------------------------------------------------ purchases: report columns
+    @staticmethod
+    def _purchase_titles(label: str) -> tuple[str, str, str]:
+        short = label.split(" (")[0]
+        if "إلكترون" in label:
+            return "رقم الفاتورة الإلكترونية", "اسم البائع", "الرقم الضريبي للبائع"
+        if "SAP" in label:
+            return "رقم الفاتورة في SAP", "اسم المورد", "رقم التسجيل الضريبي للمورد"
+        return f"رقم الفاتورة في {short}", f"اسم البائع/المورد في {short}", f"الرقم الضريبي في {short}"
+
+    def _purchase_headers(self, label_1: str, label_2: str) -> tuple[list[str], tuple[int, int]]:
+        order = (2, 1) if ("إلكترون" in label_2 and "إلكترون" not in label_1) else (1, 2)
+        titles = {1: self._purchase_titles(label_1), 2: self._purchase_titles(label_2)}
+        first, second = titles[order[0]], titles[order[1]]
+        headers = [
+            PURCHASE_LINK_ID_COL, first[0], second[0], first[1], second[1], first[2], second[2],
+            PURCHASE_INVOICE_RESULT_COL, PURCHASE_NAME_RESULT_COL, PURCHASE_TAX_RESULT_COL,
+            PURCHASE_DIFF_TYPE_COL, PURCHASE_BASIS_COL, PURCHASE_SOURCES_COL,
+        ]
+        return headers, order
+
+    def _purchase_extras(
+        self, pair_no: int, row_1: Optional[dict], row_2: Optional[dict], label_1: str, label_2: str,
+        file_1: str, file_2: str, diff_columns: Optional[list[str]] = None, note: str = "",
+    ) -> dict[str, str]:
+        headers, order = self._purchase_headers(label_1, label_2)
+        sides = {1: row_1, 2: row_2}
+        labels = {1: label_1, 2: label_2}
+        files = {1: file_1, 2: file_2}
+        short = {k: v.split(" (")[0] for k, v in labels.items()}
+        a, b = order
+        extras = {h: "" for h in headers}
+        extras[headers[0]] = f"P{pair_no:03d}"
+        for pos, side in zip((1, 2), (a, b)):
+            row = sides[side]
+            extras[headers[pos]] = row.get(COL_INVOICE, "") if row else "—"
+            extras[headers[2 + pos]] = row.get(COL_PARTY, "") if row else "—"
+            extras[headers[4 + pos]] = row.get(COL_TAX_ID, "") if row else "—"
+        sources = []
+        for side in (a, b):
+            row = sides[side]
+            sources.append(f"{short[side]}: {files[side]} (السطر {row.get('_src_row', '؟')} بعد صف العناوين)" if row else f"{short[side]}: —")
+        extras[PURCHASE_SOURCES_COL] = " | ".join(sources)
+
+        if row_1 is None or row_2 is None:
+            own = 1 if row_1 is not None else 2
+            other = 2 if own == 1 else 1
+            text = f"❌ غير موجودة في {short[other]}"
+            extras[PURCHASE_INVOICE_RESULT_COL] = extras[PURCHASE_NAME_RESULT_COL] = extras[PURCHASE_TAX_RESULT_COL] = text
+            extras[PURCHASE_DIFF_TYPE_COL] = f"موجودة في {short[own]} فقط" if not note.startswith("⚠️ فاتورة مكررة") else "فاتورة مكررة"
+            extras[PURCHASE_BASIS_COL] = "لا توجد فاتورة مقابلة" + (" | " + note.split("⚠️ ", 1)[1] if "⚠️ " in note and "مكررة" not in note else "")
+            return extras
+
+        evidence = self._purchase_evidence(row_1, row_2) or {}
+        kind = evidence.get("kind", invoice_link_kind(row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, "")))
+        inv_1, inv_2 = row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, "")
+        if inv_1 == inv_2:
+            extras[PURCHASE_INVOICE_RESULT_COL] = "✅ متطابق"
+        elif kind in STRONG_LINK_KINDS and self.options.normalize_invoice_numbers:
+            extras[PURCHASE_INVOICE_RESULT_COL] = f"✅ متطابق بعد التوحيد ({LINK_KIND_LABELS[kind]})"
+        else:
+            extras[PURCHASE_INVOICE_RESULT_COL] = "❌ مختلف (الربط تم بالمورد والمبالغ والتاريخ وليس بالرقم)"
+
+        name_1, name_2 = row_1.get(COL_PARTY, ""), row_2.get(COL_PARTY, "")
+        if not name_1 and not name_2:
+            extras[PURCHASE_NAME_RESULT_COL] = "— لا توجد بيانات اسم"
+        elif not name_1 or not name_2:
+            missing_side = 1 if not name_1 else 2
+            extras[PURCHASE_NAME_RESULT_COL] = f"⚠️ الاسم فارغ في {short[missing_side]}"
+        elif name_1 == name_2:
+            extras[PURCHASE_NAME_RESULT_COL] = "✅ متطابق"
+        elif normalize_party_name(name_1) == normalize_party_name(name_2):
+            extras[PURCHASE_NAME_RESULT_COL] = "✅ متطابق بعد التطبيع"
+        else:
+            pct = party_similarity_percent(name_1, name_2)
+            ok = party_similarity_ratio(name_1, name_2) >= self.options.party_similarity_threshold
+            extras[PURCHASE_NAME_RESULT_COL] = f"✅ متقارب ({pct}%)" if ok else f"❌ مختلف ({pct}%)"
+
+        tax_1, tax_2 = _tax_digits(row_1.get(COL_TAX_ID, "")), _tax_digits(row_2.get(COL_TAX_ID, ""))
+        has_1, has_2 = bool(tax_1.strip("0")), bool(tax_2.strip("0"))
+        if not has_1 and not has_2:
+            extras[PURCHASE_TAX_RESULT_COL] = "— لا توجد بيانات رقم ضريبي"
+        elif has_1 != has_2:
+            extras[PURCHASE_TAX_RESULT_COL] = f"⚠️ الرقم الضريبي غير موجود في {short[2 if has_1 else 1]}"
+        elif tax_1 == tax_2:
+            same = row_1.get(COL_TAX_ID, "") == row_2.get(COL_TAX_ID, "")
+            extras[PURCHASE_TAX_RESULT_COL] = "✅ متطابق" if same else "✅ متطابق بعد التطبيع"
+        else:
+            extras[PURCHASE_TAX_RESULT_COL] = "❌ مختلف"
+
+        types: list[str] = []
+        if extras[PURCHASE_INVOICE_RESULT_COL].startswith("❌"):
+            types.append(COL_INVOICE)
+        types += [c for c in (diff_columns or []) if c not in types]
+        extras[PURCHASE_DIFF_TYPE_COL] = "، ".join(types) if types else "لا يوجد اختلاف"
+        if evidence:
+            gap = evidence["gap"]
+            extras[PURCHASE_BASIS_COL] = (
+                f"{LINK_KIND_LABELS[evidence['kind']]} | تطابق مبالغ: {evidence['money']}/3 | فرق التاريخ: "
+                f"{'غير معروف' if gap is None else str(gap) + ' يوم'} | الرقم الضريبي: "
+                f"{ {'equal': 'متطابق', 'different': 'مختلف', 'unknown': 'غير متاح'}[evidence['tax']] }"
+            )
+        else:
+            extras[PURCHASE_BASIS_COL] = LINK_KIND_LABELS.get(kind, "")
+        return extras
 
     def _log_option_status(self, src_1: LoadedSource, src_2: LoadedSource) -> None:
         opts = self.options
@@ -2484,7 +2865,7 @@ def build_report_workbook(result: ComparisonResult) -> Workbook:
     # 1. Differences and duplicates sheet
     details_ws = workbook.active
     details_ws.title = SHEET_DETAILS
-    headers = result.columns + [REPORT_SOURCE_COL, REPORT_NOTE_COL]
+    headers = result.columns + [REPORT_SOURCE_COL, REPORT_NOTE_COL] + list(result.extra_columns)
     pair_colors = ("D9E1F2", "FFFFFF")
 
     def style_details(index: int, header: str, cell) -> None:

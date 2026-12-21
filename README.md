@@ -29,3 +29,6 @@ Data lives in %APPDATA%\Mizan (history, reviews, translation cache, undo log, mi
 Optional: fill CODE_COLUMNS_TO_TINT / CODE_COLUMNS_TO_HIDE in modules/sorter_engine.py.
 
 Version: see version.py (currently shown in the window title and the footer). After every change run `python bump_version.py patch`.
+
+Tests: `python -m unittest discover -s tests -v` (purchase-invoice matching: similar numbers, leading zeros,
+missing/duplicate invoices, name and tax-id differences, formatting differences, row order, gaps in the middle).
