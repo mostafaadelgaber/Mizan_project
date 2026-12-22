@@ -81,7 +81,7 @@ class SorterView(ctk.CTkFrame):
     def _toggle_monitor(self) -> None:
         svc = self.app.sorter
         if svc.running:
-            svc.stop()
+            svc.stop(wait=False)  # never block the UI thread while a COM call finishes
         else:
             if eng.xw is None:
                 messagebox.showerror("مكتبة ناقصة", "مكتبتا xlwings و pywin32 مطلوبتان لهذه الوحدة (ويندوز + Excel).")
@@ -131,12 +131,16 @@ class SorterView(ctk.CTkFrame):
                 self.app.toast.show("✔  تم اكتشاف ملف الفواتير: " + payload["name"])
             else:
                 self.popup.show_for_file(payload["name"], payload["path"])
+        elif kind == "log":
+            self._log(payload["line"])  # Excel cleanup status, shown in full (English technical line)
         elif kind == "progress":
             self.progress.update_progress(payload["value"], f"جاري معالجة {payload['name']}")
         elif kind == "done":
             ok = payload["ok"]
             self.progress.update_progress(1.0 if ok else 0.0, payload["message"])
             self._log(f"{payload['name']}: {payload['message']}")
+            if payload.get("detail") and not payload["ok"]:
+                self._log(payload["detail"])  # full error text, not shortened
             self.popup.withdraw()
             if ok:
                 self.app.toast.show("✔  تمت معالجة ملف الفواتير")

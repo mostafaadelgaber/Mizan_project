@@ -81,9 +81,12 @@ class SorterPopup(tk.Toplevel):
         else:
             _l, _t, right, bottom = _work_area(self)
             self.geometry(f"{WIDTH}x{height}+{right - WIDTH - 16}+{bottom - height - 16}")
-        self.deiconify()
-        self.lift()
-        self.attributes("-topmost", True)
+        try:
+            self.deiconify()
+            self.lift()
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass  # the main window is closing
 
     def _run(self) -> None:
         path = self.path
