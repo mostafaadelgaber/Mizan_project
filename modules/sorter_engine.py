@@ -40,6 +40,7 @@ DATE_ONLY_HEADER = "تاريخ الإصدار (تاريخ فقط)"
 EXECUTION_MARKER_NOTE = "MIZAN_SORTING_EXECUTED_V1"
 LEGACY_MARKER_NOTE = "SORTING_TOOL_EXECUTED_V1"
 POLL_INTERVAL_SEC = 2.0
+STOP_JOIN_SEC = 8.0               # how long stop(wait=True) lets a running job roll back and restore Excel
 READY_WAIT_SEC = 5.0              # wait for Excel to leave cell-edit mode / modal dialogs before touching it
 RESTORE_RETRY_SEC = 10.0          # keep trying to restore Excel flags while Excel is busy
 RESTORE_RETRY_STEP = 0.25
@@ -77,6 +78,9 @@ ARABIC_STATUS = {
     "MISSING_COLS": "أعمدة مطلوبة غير موجودة في الشيت",
     "EMPTY_DATA": "لا توجد صفوف فواتير في الشيت",
     "ERROR": "حدث خطأ غير متوقع أثناء المعالجة",
+    "ABORTED": "تم إيقاف المعالجة قبل اكتمالها وتم التراجع عن التعديلات",
+    "SHEET_PROTECTED": "الشيت محمي بكلمة مرور أو بحماية الورقة، لم يتم تعديل أي شيء",
+    "READ_ONLY": "الملف مفتوح للقراءة فقط (مقفل بواسطة مستخدم آخر أو برنامج آخر) ولا يمكن حفظه، لم يتم تعديل أي شيء",
     "UNAVAILABLE": "مكتبات التحكم في Excel غير مثبتة (xlwings / pywin32)",
 }
 
@@ -120,6 +124,9 @@ def _has_target_sheet(wb) -> bool:
         return False
 
 
+_SCAN_STATE = {"apps": 0}  # number of Excel instances seen by the last scan (monitor thread only)
+
+
 def _scan_workbooks() -> tuple[list[tuple[str, str]], bool]:
     """Return (matches, complete). complete=False when Excel was busy/closing during the scan,
     so the caller must not treat missing workbooks as closed."""
@@ -129,8 +136,10 @@ def _scan_workbooks() -> tuple[list[tuple[str, str]], bool]:
     seen: set[str] = set()
     complete = True
     app = wb = None
+    _SCAN_STATE["apps"] = 0
     try:
         for app in xw.apps:
+            _SCAN_STATE["apps"] += 1
             for wb in app.books:
                 name = str(wb.name)
                 if not is_target_name(name):
@@ -239,6 +248,26 @@ def _delete_column_by_header(ws, header: str) -> None:
 
 # ----------------------------------------------------------------------------- processing
 
+# HRESULTs that mean "Excel (or the object) no longer exists": there is nothing to restore and the
+# reference must be dropped at once, otherwise a closing Excel cannot exit (orphaned EXCEL.EXE).
+EXCEL_GONE_HRESULTS = {
+    -2147023174,  # 0x800706BA RPC server unavailable
+    -2147023170,  # 0x800706BE RPC call failed
+    -2147417848,  # 0x80010108 object invoked has disconnected from its clients
+    -2146959355,  # 0x80080005 server execution failed
+    -2147221021,  # 0x800401E3 operation unavailable (object no longer registered)
+}
+
+
+def _is_excel_gone(exc: BaseException) -> bool:
+    code = exc.args[0] if getattr(exc, "args", None) else None
+    return isinstance(code, int) and code in EXCEL_GONE_HRESULTS
+
+
+class _AbortRequested(Exception):
+    """Raised at a checkpoint when the app is stopping; the job is rolled back and Excel restored."""
+
+
 class CleanupReport:
     """Collects the cleanup status of one job; unrestored states are retried by the monitor."""
 
@@ -262,6 +291,7 @@ class _ExcelState:
         self.to_restore: list[str] = []
         self.clear_cutcopy = False
         self.ticks = 0
+        self.gone = False
 
     def apply(self) -> None:
         for name in self.FLAGS:
@@ -279,25 +309,34 @@ class _ExcelState:
         try:
             action()
             return True
-        except Exception:
+        except Exception as exc:
+            if _is_excel_gone(exc):
+                self.gone = True
             return False
 
-    def restore(self, wait_sec: float = RESTORE_RETRY_SEC) -> list[str]:
+    def restore(self, wait_sec: Optional[float] = None) -> list[str]:
         """Restore what is left; returns the names that are still not restored."""
-        deadline = time.time() + wait_sec
+        deadline = time.time() + (RESTORE_RETRY_SEC if wait_sec is None else wait_sec)
         while True:
-            if not self._try(lambda: setattr(self.excel, "CutCopyMode", False)):
-                pass  # clearing the marching ants is cosmetic and must never block the real flags
-            for name in list(self.to_restore):
-                if self._try(lambda n=name: setattr(self.excel, n, self.prev[n])):
-                    self.to_restore.remove(name)
+            if self.excel is not None:
+                if not self._try(lambda: setattr(self.excel, "CutCopyMode", False)):
+                    pass  # clearing the marching ants is cosmetic and must never block the real flags
+                for name in list(self.to_restore):
+                    if self.gone:
+                        break
+                    if self._try(lambda n=name: setattr(self.excel, n, self.prev[n])):
+                        self.to_restore.remove(name)
+            if self.gone:  # Excel was closed: nothing to restore, release the reference immediately
+                self.to_restore.clear()
+                self.excel = None
             if not self.to_restore or time.time() >= deadline:
                 return list(self.to_restore)
             time.sleep(RESTORE_RETRY_STEP)
 
 
 def process_workbook(path_or_name: str, create_backup: bool = False, save_after: bool = False,
-                     report: Optional[CleanupReport] = None) -> tuple[bool, str, str]:
+                     report: Optional[CleanupReport] = None,
+                     should_abort: Optional[Callable[[], bool]] = None) -> tuple[bool, str, str]:
     """Run the rules on one open workbook. Returns (ok, status_code, English message)."""
     if xw is None:
         return False, "UNAVAILABLE", "xlwings / pywin32 are not installed."
@@ -338,12 +377,28 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
 
     excel = target_app.api
     ws = target_ws.api
-    if not _wait_until_ready(excel):
+    if not _wait_until_ready(excel, should_abort=should_abort):
         return False, "EXCEL_BUSY", "Excel is editing a cell."
     try:
         _ = ws.Cells(1, 1).Value
     except Exception:
         return False, "EXCEL_BUSY", "Excel is editing a cell."
+
+    # Locks that would make the job fail half-way: refuse BEFORE the first change is made.
+    try:
+        if bool(ws.ProtectContents):
+            return False, "SHEET_PROTECTED", f"Sheet '{TARGET_SHEET_NAME}' is protected; nothing was changed."
+    except Exception:
+        pass  # property not readable: carry on exactly as before
+    try:
+        if save_after and bool(target_wb.api.ReadOnly):
+            return False, "READ_ONLY", f"'{target_wb.name}' is open read-only (locked); nothing was changed."
+    except Exception:
+        pass
+
+    def checkpoint() -> None:
+        if should_abort is not None and should_abort():
+            raise _AbortRequested()
 
     state = _ExcelState(excel)
     inserted: list[str] = []
@@ -371,6 +426,7 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
         if last_row < 2:
             return False, "EMPTY_DATA", f"No invoice rows in '{TARGET_SHEET_NAME}'."
 
+        checkpoint()
         # Rule 1: =INT() date-only column
         date_idx = issue + 1
         ws.Columns(date_idx).Insert(Shift=XL_TO_RIGHT)
@@ -383,6 +439,7 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
         date_range.Interior.Pattern = XL_SOLID
         date_range.Interior.Color = _bgr(GREEN)
 
+        checkpoint()
         # Rule 2: Total / Qty column
         hm = _headers(ws)
         qty, total = _find(hm, QTY_NAMES), _find(hm, TOTAL_NAMES)
@@ -404,6 +461,7 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
 
         # Rules 3 and 4: swap name <-> tax id
         for names, taxes in ((SELLER_NAME, SELLER_TAX), (BUYER_NAME, BUYER_TAX)):
+            checkpoint()
             hm = _headers(ws)
             _swap(ws, _find(hm, names), _find(hm, taxes))
             swapped.append((names, taxes))
@@ -429,10 +487,15 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
         final_date = hm.get(normalize_arabic(DATE_ONLY_HEADER))
         if final_date:
             ws.Columns(final_date).AutoFit()
+        checkpoint()
         if save_after:
             target_wb.save()
         return True, "SUCCESS", f"Updated '{target_wb.name}' ({last_row - 1} rows).{backup_note}"
 
+    except _AbortRequested:
+        log.info("Stop requested; rolling the workbook back")
+        _rollback(ws, excel, inserted, swapped)
+        return False, "ABORTED", "Processing was stopped before it finished; changes were rolled back."
     except Exception as exc:
         log.exception("Processing failed; rolling back")
         _rollback(ws, excel, inserted, swapped)
@@ -441,7 +504,9 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
         left = state.restore()
         names = ", ".join(_ExcelState.FLAGS)
         if report is not None:
-            if left:
+            if state.gone:
+                report.lines.append("Excel was closed during the job; nothing is left to restore")
+            elif left:
                 report.pending.append(state)
                 report.lines.append("Excel cleanup incomplete (Excel is busy), still to restore: " + ", ".join(left))
             else:
@@ -453,16 +518,17 @@ def process_workbook(path_or_name: str, create_backup: bool = False, save_after:
         target_app = target_wb = target_ws = excel = ws = None  # release the COM wrappers of this job
 
 
-def _wait_until_ready(excel, timeout: float = READY_WAIT_SEC) -> bool:
+def _wait_until_ready(excel, timeout: Optional[float] = None,
+                      should_abort: Optional[Callable[[], bool]] = None) -> bool:
     """Wait until Excel accepts calls (not in cell-edit mode / modal dialog). Unknown = ready."""
-    deadline = time.time() + timeout
+    deadline = time.time() + (READY_WAIT_SEC if timeout is None else timeout)
     while True:
         try:
             if excel.Ready:
                 return True
         except Exception:
             pass
-        if time.time() >= deadline:
+        if time.time() >= deadline or (should_abort is not None and should_abort()):
             return False
         time.sleep(0.25)
 
@@ -501,6 +567,8 @@ class SorterService:
         self._executed: set[str] = set()
         self._jobs: "queue.Queue[str]" = queue.Queue()
         self._pending: list[_ExcelState] = []
+        self._scan_ticks = 0
+        self._last_apps = 0
         self.current: dict[str, str] = {}
 
     @property
@@ -528,7 +596,7 @@ class SorterService:
     def _join_and_report(self) -> None:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=3)
+            thread.join(timeout=STOP_JOIN_SEC)  # a running job notices the stop at its next checkpoint
             if thread.is_alive():
                 log.warning("Excel monitor is still finishing a COM call; it will exit as soon as Excel answers")
             else:
@@ -558,6 +626,20 @@ class SorterService:
             if pythoncom is not None:
                 pythoncom.CoUninitialize()
 
+    def _collect_com_garbage(self) -> None:
+        """xlwings wrappers can sit in reference cycles; free them as soon as Excel is not used any more.
+
+        Young generations are cheap and run while Excel is open; a full collection runs the moment the
+        last Excel instance disappears, so a closed Excel is not kept alive by this process.
+        """
+        apps = _SCAN_STATE["apps"]
+        if apps:
+            self._scan_ticks += 1
+            gc.collect(1)
+        if (self._last_apps and not apps) or (apps and self._scan_ticks % 30 == 0):
+            gc.collect()
+        self._last_apps = apps
+
     def _finish_pending(self, final: bool = False) -> None:
         """Retry flags that Excel refused to restore earlier (user was editing a cell)."""
         for state in list(self._pending):
@@ -575,6 +657,7 @@ class SorterService:
     def _tick(self) -> None:
         self._finish_pending()
         matches, complete = _scan_workbooks()
+        self._collect_com_garbage()
         open_keys = {os.path.normcase(p) for _n, p in matches}
         if complete:  # a scan interrupted by a busy Excel must not look like "workbook closed"
             self._seen &= open_keys  # forget closed workbooks so a reopened file is detected again
@@ -596,7 +679,12 @@ class SorterService:
             name = os.path.basename(path)
             self.emit("progress", {"name": name, "value": 0.1})
             report = CleanupReport()
-            ok, code, message = process_workbook(path, self.create_backup, self.save_after, report)
+            try:
+                ok, code, message = process_workbook(path, self.create_backup, self.save_after, report,
+                                                     should_abort=self._stop.is_set)
+            except Exception as exc:  # a COM failure outside the guarded block must still end the job visibly
+                log.exception("Job crashed before it could start")
+                ok, code, message = False, "ERROR", f"Unexpected error: {exc}"
             self._pending.extend(report.pending)
             for line in report.lines:
                 self.emit("log", {"line": line})

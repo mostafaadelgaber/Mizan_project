@@ -93,6 +93,7 @@ class MatcherView(ctk.CTkFrame):
         self.open_btn.pack(side="right", padx=6)
         button(actions, "التقارير المجمعة", self._open_consolidated, "neutral", width=130).pack(side="right")
         button(actions, "السجل", self._open_history, "neutral", width=80).pack(side="left")
+        button(actions, "دمج ملفات SAP", self._open_sap_merger, "neutral", width=120).pack(side="left", padx=6)
         self.summary = label(actions, "", 12, muted=True)
         self.summary.pack(side="left", padx=12)
 
@@ -413,6 +414,19 @@ class MatcherView(ctk.CTkFrame):
             messagebox.showerror("تعذر الفتح", "تعذر فتح التقرير، ربما تم نقله أو حذفه.")
 
     # ---------------------------------------------------------------- history and consolidated reports
+    def _open_sap_merger(self) -> None:
+        """Open the SAP Excel merger window (self-contained: modules/sap_excel_merger.py)."""
+        try:
+            from modules.sap_excel_merger import open_sap_merger_window
+            open_sap_merger_window(self.winfo_toplevel(), on_merged=self._on_sap_merged)
+        except Exception as exc:
+            log.error("SAP merger could not be opened: %s", exc)
+            messagebox.showerror("دمج ملفات SAP", f"تعذر فتح نافذة دمج ملفات SAP:\n{exc}")
+
+    def _on_sap_merged(self, summary: str, out_path: str) -> None:
+        self.app.toast.show("✔  تم دمج ملفات SAP")
+        self.app.record_activity("دمج SAP", f"{summary} — {Path(out_path).name}")
+
     def _open_history(self) -> None:
         win = ctk.CTkToplevel(self)
         win.title("سجل المراجعات")

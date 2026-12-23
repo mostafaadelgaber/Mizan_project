@@ -34,3 +34,6 @@ Tests: `python -m unittest discover -s tests -v` (purchase-invoice matching: sim
 missing/duplicate invoices, name and tax-id differences, formatting differences, row order, gaps in the middle).
 
 Build the exe (Windows): double-click `build_exe.bat` (uses `Mizan.spec` and `Icon.ico`) -> `dist\Mizan.exe`.
+
+SAP merger: `modules/sap_excel_merger.py` (button «دمج ملفات SAP» on the matcher page). Engine = pure openpyxl;
+the dialog takes its palette from core.theme (override with `configure_theme(...)`).
