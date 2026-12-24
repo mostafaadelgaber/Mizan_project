@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.8.1 (2026-12-24)
+
+- Build: `Mizan.spec` is now in the repository (`*.spec` in .gitignore had excluded it, so a fresh clone could not run `build_exe.bat`).
+
 ## 1.8 (2026-12-24)
 
 - Close: the window hides at once and the Excel monitor is stopped without blocking the UI (8.0 s -> 0.14 s with the monitor on, measured on Linux).
