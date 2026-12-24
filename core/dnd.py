@@ -8,6 +8,7 @@ the main window; the app routes the dropped paths to the active module.
 import ctypes
 import sys
 import tkinter as tk
+from collections import deque
 
 from core.log import get_logger
 
@@ -120,6 +121,7 @@ def enable_windows_drag_drop(window, on_files_dropped_callback):
     ]
     def_wndproc.restype = LRESULT_T
 
+    pending: deque = deque()
     hook_state = {
         "hwnd": hwnd_val,
         "prev_proc": 0,
@@ -143,10 +145,8 @@ def enable_windows_drag_drop(window, on_files_dropped_callback):
                     shell32.DragFinish(h_drop)
 
                 if dropped_paths and callable(on_files_dropped_callback):
-                    try:
-                        window.after(50, lambda p=list(dropped_paths): on_files_dropped_callback(p))
-                    except tk.TclError:
-                        pass
+                    # no Tk call here: re-entering Tcl inside a window procedure can crash Python
+                    pending.append(dropped_paths)
                 return int(0)
 
             prev_val = int(hook_state["prev_proc"])
@@ -187,6 +187,10 @@ def enable_windows_drag_drop(window, on_files_dropped_callback):
             return
         hook_state["restored"] = True
         try:
+            window.after_cancel(hook_state["poll"])
+        except (KeyError, tk.TclError):
+            pass
+        try:
             shell32.DragAcceptFiles(HWND_T(hwnd_val), 0)
         except Exception:
             pass
@@ -200,6 +204,11 @@ def enable_windows_drag_drop(window, on_files_dropped_callback):
 
     hook_state["restore"] = _restore
 
+    def _poll():
+        hook_state["poll"] = window.after(100, _poll)
+        while pending:
+            on_files_dropped_callback(pending.popleft())
+
     callback_obj = WNDPROC(_wnd_proc)
     window._wnd_proc_ref = callback_obj
     prev_proc = set_wndproc(HWND_T(hwnd_val), GWLP_WNDPROC, callback_obj)
@@ -210,6 +219,8 @@ def enable_windows_drag_drop(window, on_files_dropped_callback):
     window._native_dnd_controllers.append(hook_state)
 
     shell32.DragAcceptFiles(HWND_T(hwnd_val), 1)
+    tk.Misc.bind(window, "<Destroy>", lambda e: _restore() if e.widget is window else None, "+")
+    _poll()
     return hook_state
 
 

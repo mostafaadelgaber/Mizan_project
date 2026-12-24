@@ -28,6 +28,7 @@ TILE_META = {
     eng.SOURCE_DUMP: ("⇩", "ملف Excel التفريغ"),
 }
 FILETYPES = [("Excel / CSV", "*.xlsx *.xlsm *.xls *.csv"), ("All files", "*.*")]
+EXCEL_SUFFIXES = (".xlsx", ".xlsm", ".xls", ".csv")
 
 
 class MatcherView(ctk.CTkFrame):
@@ -54,6 +55,7 @@ class MatcherView(ctk.CTkFrame):
             "exclude_totals": tk.BooleanVar(value=True),
             "fill_names": tk.BooleanVar(value=True),
             "word_report": tk.BooleanVar(value=True),
+            "translate": tk.BooleanVar(value=False),
         }
         self.col_vars = {c: tk.BooleanVar(value=True) for c in eng.COMPARABLE_COLUMNS}
         self._build()
@@ -160,6 +162,7 @@ class MatcherView(ctk.CTkFrame):
             "separators": "تجاهل فواصل الرقم الضريبي",
             "typos": "تجاهل الأخطاء الإملائية الطفيفة",
             "merge": "دمج البنود المعفاة والخاضعة",
+            "translate": "ترجمة الأسماء الإنجليزية للعربية (عبر الإنترنت)",
         }
         for key, text in texts.items():
             ctk.CTkCheckBox(box, text=text, variable=self.opt_vars[key], font=ctk.CTkFont(theme.FONT, 12),
@@ -184,13 +187,43 @@ class MatcherView(ctk.CTkFrame):
         return box
 
     # ---------------------------------------------------------------- file handling
-    def add_dropped(self, paths: list[str]) -> None:
-        """Dropped Excel/CSV files fill the first empty slots (SAP, e-invoice, dump)."""
-        valid = [Path(p) for p in paths if Path(p).suffix.lower() in (".xlsx", ".xlsm", ".xls", ".csv")]
-        for path in valid:
-            slot = next((s for s in eng.SOURCE_TYPES if self.paths[s] is None), None)
+    def source_at(self, widget) -> Optional[str]:
+        """The source tile that contains widget (the drop target), if any."""
+        while widget is not None:
+            for source, tile in self.tiles.items():
+                if widget is tile:
+                    return source
+            widget = widget.master
+        return None
+
+    def add_dropped(self, paths: list[str], target: Optional[str] = None) -> None:
+        """A drop on a tile fills that tile; anywhere else the file's headers choose the tile."""
+        valid = [Path(p) for p in paths if Path(p).suffix.lower() in EXCEL_SUFFIXES and Path(p).is_file()]
+        if len(valid) < len(paths):
+            log.warning("Dropped items ignored (not an Excel/CSV file): %d", len(paths) - len(valid))
+            self.app.toast_error("المسموح: ملفات Excel أو CSV فقط")
+        if target and valid:
+            self._set_file(target, valid.pop(0))
+        if not valid:
+            return
+
+        def detect() -> None:  # reading headers can be slow: keep it off the UI thread
+            found = [(path, eng.guess_source_type(path)) for path in valid]
+            self.app.post(lambda: self._place(found, target))
+
+        threading.Thread(target=detect, daemon=True, name="drop-detect").start()
+
+    def _place(self, found: list, taken: Optional[str]) -> None:
+        used = {taken} if taken else set()
+        for path, kind in sorted(found, key=lambda item: item[1] is None):  # recognised templates first
+            slot = kind if kind and kind not in used else next(
+                (s for s in (eng.SOURCE_DUMP, eng.SOURCE_SAP, eng.SOURCE_EINV)
+                 if self.paths[s] is None and s not in used), None)
             if slot is None:
-                break
+                log.warning("No free slot for dropped file: %s", path)
+                self.app.toast_error("لا توجد خانة فارغة: " + path.name)
+                continue
+            used.add(slot)
             self._set_file(slot, path)
 
     def _choose(self, source: str) -> None:
@@ -202,6 +235,7 @@ class MatcherView(ctk.CTkFrame):
         self.paths[source] = path
         self.name_labels[source].configure(text=eng.shorten_filename(path.name, 34), text_color=theme.C_TEXT)
         self.tiles[source].configure(border_color=theme.C_PRIMARY)
+        log.info("Source file #%d selected: %s", eng.SOURCE_TYPES.index(source) + 1, path)
 
     def _clear(self, source: str) -> None:
         self.paths[source] = None
@@ -255,6 +289,7 @@ class MatcherView(ctk.CTkFrame):
             normalize_invoice_numbers=self.opt_vars["normalize_ids"].get(),
             exclude_total_rows=self.opt_vars["exclude_totals"].get(),
             fill_pivot_names=self.opt_vars["fill_names"].get(),
+            translate_names=self.opt_vars["translate"].get(),
             selected_columns=columns,
         )
         company = self.company_var.get().strip() or "شركة غير محددة"

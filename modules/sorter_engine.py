@@ -575,6 +575,12 @@ class SorterService:
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
 
+    @property
+    def alive(self) -> bool:
+        """The monitor thread has not exited yet (it may still be restoring Excel)."""
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
     def start(self) -> None:
         if self.running:
             return

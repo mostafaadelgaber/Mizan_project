@@ -12,13 +12,10 @@ import difflib
 import hashlib
 import json
 import os
-import queue
 import re
 import subprocess
 import sys
 import tempfile
-import threading
-import traceback
 import warnings
 import zipfile
 from collections import Counter, defaultdict, deque
@@ -35,7 +32,11 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from core.paths import app_data_dir
+from core.log import get_logger
+from modules.translation import Translator
 from version import APP_VERSION, LAST_UPDATE
+
+log = get_logger("matcher_engine")
 
 APP_TITLE = "invoice matcher"
 APP_SUBTITLE = "أداة مطابقة الفواتير"
@@ -217,54 +218,65 @@ EINV_META_COLUMNS = {
 
 ACCOUNTING_SYNONYMS: dict[str, list[str]] = {
     COL_DATE: [
+        "تاريخ الاصدار", "invoice date", "document date",
         "تاريخ", "التاريخ", "تاريخ الفاتورة", "تاريخ المستند", "تاريخ الإصدار", "تاريخ التقديم",
         "date", "inv date", "posting date", "doc date", "issue date", "submission date",
     ],
     COL_INVOICE: [
+        "invoice number", "رقم فاتوره المورد", "internal number", "billing document", "رقم الفاتورة الداخلي",
         "فاتوره", "الفاتوره", "فاتورة", "الفاتورة", "رقم الفاتورة", "رقم الفاتوره",
         "رقم المستند", "رقم فاتورة المورد", "رقم المستند (رقم فاتورة المورد)", "الرقم الداخلي",
         "الرقم الداخلى", "رقم الإيصال", "invoice", "invoice no", "inv no",
         "doc no", "document", "internal id", "internalid",
     ],
     COL_TAX_ID: [
+        "رقم التسجيل الضريبي للمورد", "الرقم الضريبي للمورد", "الرقم الضريبي للعميل", "رقم تسجيل المورد", "رقم تسجيل العميل", "tax registration number", "customer tax id", "vendor tax id", "supplier tax id", "buyer tax id", "seller tax id",
         "تسجيل", "رقم التسجيل", "التسجيل الضريبي", "رقم التسجيل الضريبي", "رقم التسجيل الضريبي للعميل",
         "البطاقة الضريبية", "رقم تسجيل البائع", "رقم تسجيل المشتري", "الرقم الضريبى للمشترى",
         "الرقم الضريبى للبائع", "الرقم الضريبي", "الرقم الضريبى",
         "tax id", "vat reg", "vat no", "reg no", "tin", "registration",
     ],
     COL_NET: [
+        "الإجمالي قبل الضريبة", "المبلغ قبل الضريبة", "net value", "total before tax",
         "المبلغ الصافي", "قيمة الفاتورة", "صافي القيمة", "صافي", "القيمة بعد الخصم", "القيمه بعد الخصم",
         "صافي المبلغ", "net", "net amount", "subtotal",
     ],
     COL_WHT_DISCOUNT: [
+        "خصم من المنبع", "الخصم من المنبع", "الخصم من المنبع تحت حساب الضريبة", "ضريبة خصم المنبع", "withholding",
         "الخصم تحت حساب الضريبة", "خصم تحت حساب الضريبة", "تحت حساب الضريبة",
         "ضريبة الخصم", "خصم المنبع", "خصم ارباح تجارية وصناعية", "خصم أرباح تجارية وصناعية",
         "sum of ا ت ص", "ا ت ص", "ا.ت.ص", "أ.ت.ص", "أ ت ص", "withholding tax", "wht",
     ],
     COL_INVOICE_DISCOUNT: [
+        "خصم على الفاتورة", "header discount",
         "خصم الفاتورة", "الخصم التجاري", "خصم تجاري", "invoice discount", "trade discount",
     ],
     COL_EXTRA_DISCOUNT: [
+        "خصومات إضافية",
         "خصم إضافي", "خصم اضافي", "الخصم الإضافي", "الخصم الاضافي", "extra discount", "additional discount",
     ],
     COL_TABLE_TAX: [
         "ضريبة الجدول النسبية", "ضريبة الجدول", "ضريبة جدول", "سلع الجدول", "table tax", "schedule tax",
     ],
     COL_OTHER_FEES: [
+        "مصروفات أخرى", "service charge",
         "الرسوم الأخرى", "الرسوم الاخرى", "رسوم أخرى", "رسوم اخرى", "مصاريف أخرى", "مصاريف اخرى",
         "other charges", "other fees",
     ],
     COL_VAT: [
+        "vat value",
         "ضريبة", "الضريبة", "ضريبه", "الضريبه", "ضريبة القيمة المضافة", "قيمة الضريبة",
         "إجمالي الضريبة", "ض.ق.م", "ض ق م", "ض.ق.م.", "ضريبة ق.م", "vat", "tax", "vat amount",
         "tax amount", "total tax",
     ],
     COL_TOTAL: [
+        "الإجمالي شامل الضريبة", "المبلغ شامل الضريبة", "total incl vat", "invoice total",
         "اجمالي", "الإجمالي", "لاجمالي", "الاجمالي", "إجمالي الفاتورة", "إجمالى الفاتورة",
         "الإجمالي الكلي", "إجمالي", "إجمالى", "الإجمالى", "اجمالي القيمة", "إجمالي المبيعات",
         "المبلغ", "total", "amount", "gross", "total amount", "grand total",
     ],
     COL_PARTY: [
+        "supplier", "supplier name", "customer name", "vendor name", "buyer name", "seller name",
         "العميل", "اسم العميل", "المورد", "اسم المورد", "الشركة", "اسم البائع", "إسم البائع",
         "اسم المشترى", "إسم المشترى", "اسم المشتري", "الاسم", "العميل / المورد", "العميل/المورد",
         "customer", "vendor", "client", "name", "vendor/customer", "issuer name", "receiver name",
@@ -618,6 +630,13 @@ def _literal_invoice_id(value: object) -> str:
     return text
 
 
+_LEGAL_FORM_WORDS = frozenset({"شركه", "مؤسسه", "موسسه", "ش", "م", "ذ", "شمم", "ذمم"})
+
+
+def _name_core(name: object) -> str:
+    return " ".join(w for w in normalize_party_name(name).split() if w not in _LEGAL_FORM_WORDS)
+
+
 def _is_total_text(value: object) -> bool:
     return bool(TOTAL_ROW_RE.search(normalize_arabic_text(value).lower()))
 
@@ -788,6 +807,34 @@ def _identify_schema(headers: list[str], user_hint: str) -> str:
     return f"هيكل عام ({user_hint})"
 
 
+def guess_source_type(path: Path) -> Optional[str]:
+    """SOURCE_SAP / SOURCE_EINV when the headers are a known template, else None (e.g. a dump file)."""
+    try:
+        if path.suffix.lower() in (".xlsx", ".xlsm"):
+            book = load_workbook(path, read_only=True, data_only=True)
+            try:
+                frames = [pd.DataFrame(list(ws.iter_rows(max_row=HEADER_SCAN_ROWS, values_only=True))) for ws in book]
+            finally:
+                book.close()
+        elif path.suffix.lower() == ".csv":
+            frames = [_read_csv_with_fallback(path).head(HEADER_SCAN_ROWS)]
+        else:
+            frames = list(pd.read_excel(path, sheet_name=None, header=None, nrows=HEADER_SCAN_ROWS).values())
+        for raw in frames:
+            if raw.empty:
+                continue
+            row, found = _detect_header_row(raw)
+            if found:
+                schema = _identify_schema([str(v) for v in raw.iloc[row] if not _is_blank(v)], "")
+                if schema == SCHEMA_SAP:
+                    return SOURCE_SAP
+                if schema in (SCHEMA_EINV, SCHEMA_RECEIPT):
+                    return SOURCE_EINV
+    except Exception as exc:  # unreadable here: the comparison itself reports the real error
+        log.warning("Could not read headers of %s: %s", path.name, exc)
+    return None
+
+
 def _find_column(df: pd.DataFrame, header: str) -> Optional[str]:
     target = normalize_arabic_text(header)
     return next((c for c in df.columns if normalize_arabic_text(c) == target), None)
@@ -936,6 +983,12 @@ def load_invoice_file(
         standardized_data, mapped_columns, unknown_columns = _map_fixed_schema(
             raw_df, SAP_COLUMN_MAP, SAP_META_COLUMNS, "بيان تفصيلي",
         )
+        # both customer and supplier columns in one file: the transaction type decides which is the other party
+        side = "مورد" if PURCHASE_TEXT in transaction_type else "عميل"
+        for header, std in ((f"اسم ال{side}", COL_PARTY), (f"رقم التسجيل الضريبي ل{'لمورد' if side == 'مورد' else 'لعميل'}", COL_TAX_ID)):
+            col_match = _find_column(raw_df, header)
+            if col_match:
+                standardized_data[std] = raw_df[col_match]
         for extra in SAP_RAW_EXTRAS:
             col_match = _find_column(raw_df, extra)
             if col_match:
@@ -1060,6 +1113,7 @@ class ComparisonOptions:
     normalize_invoice_numbers: bool = True
     exclude_total_rows: bool = True
     fill_pivot_names: bool = True
+    translate_names: bool = False  # EN -> AR before comparing party names (sends names to Google)
     cents_tolerance: Decimal = Decimal("0.05")
     party_similarity_threshold: float = PARTY_SIMILARITY_THRESHOLD
     selected_columns: tuple[str, ...] = tuple(COMPARABLE_COLUMNS)
@@ -1178,6 +1232,27 @@ class CellComparator:
         self.options = options
         self.receipt_mode = False  # electronic receipts: retail buyers have no tax id
         self.purchase_mode = False  # purchases: invoice ids relate by invoice_link_kind (stricter than the core test)
+        self.ignore_legal_form = False  # SAP vs dump: "شركة النور ش.م.م" is "النور"
+        self.translator: Optional[Translator] = None
+        self.translations: dict[tuple[str, str], str] = {}  # (english, arabic) -> translation that matched
+
+    def party_ratio(self, a: str, b: str) -> float:
+        ratio = party_similarity_ratio(a, b)
+        if self.ignore_legal_form and _name_core(a) and _name_core(a) == _name_core(b):
+            return 1.0
+        threshold = self.options.party_similarity_threshold
+        if not self.options.translate_names or ratio >= threshold:
+            return ratio
+        for english, arabic in ((a, b), (b, a)):
+            if Translator.needs_translation(english) and not Translator.needs_translation(arabic):
+                if self.translator is None:
+                    self.translator = Translator()
+                translated = self.translator.translate(english)
+                translated_ratio = party_similarity_ratio(translated, arabic)
+                if translated_ratio >= threshold:
+                    self.translations[(english, arabic)] = translated
+                    return translated_ratio
+        return ratio
 
     def equal(self, column: str, a: str, b: str) -> bool:
         if a == b:
@@ -1199,9 +1274,8 @@ class CellComparator:
                 return False
             if normalize_party_name(a) == normalize_party_name(b):
                 return True
-            if self.options.ignore_minor_text_typos:
-                return party_similarity_ratio(a, b) >= self.options.party_similarity_threshold
-            return False
+            required = self.options.party_similarity_threshold if self.options.ignore_minor_text_typos else 1.0
+            return self.party_ratio(a, b) >= required
         is_strict = column in STRICT_COLUMNS
         number_a = None if is_strict else parse_decimal(a)
         number_b = None if is_strict else parse_decimal(b)
@@ -1231,6 +1305,34 @@ class InvoiceComparer:
         self.comparator = CellComparator(options)
         self.logs: list[LogEntry] = []
         self.cancelled_receipts: dict[str, str] = {}
+        self._sap_side: Optional[int] = None  # 1 or 2 when the pair is SAP vs e-invoice
+
+    def _wht_explains(self, row_1: dict, row_2: dict) -> bool:
+        """SAP vs e-invoice: e-invoice total + withholding tax == SAP total is not a difference."""
+        if self._sap_side is None:
+            return False
+        sap, einv = (row_1, row_2) if self._sap_side == 1 else (row_2, row_1)
+        wht = abs(to_decimal(einv.get(COL_WHT_DISCOUNT, 0)))
+        tolerance = self.options.cents_tolerance if self.options.ignore_small_cent_differences else _ZERO
+        gap = to_decimal(einv.get(COL_TOTAL, 0)) + wht - to_decimal(sap.get(COL_TOTAL, 0))
+        return wht != _ZERO and abs(gap) <= tolerance
+
+    def _same(self, column: str, row_1: dict, row_2: dict) -> bool:
+        if self.comparator.equal(column, row_1.get(column, ""), row_2.get(column, "")):
+            return True
+        if column not in (COL_TOTAL, COL_WHT_DISCOUNT) or not self._wht_explains(row_1, row_2):
+            return False
+        sap = row_1 if self._sap_side == 1 else row_2
+        return column == COL_TOTAL or to_decimal(sap.get(COL_WHT_DISCOUNT, 0)) == _ZERO
+
+    def _log_wht(self, row_1: dict, row_2: dict) -> None:
+        if self._wht_explains(row_1, row_2):
+            sap, einv = (row_1, row_2) if self._sap_side == 1 else (row_2, row_1)
+            self._log(
+                "إيضاح خصم تحت حساب الضريبة",
+                f"الفاتورة ({sap.get(COL_INVOICE, '')}): إجمالي الإلكترونية {einv.get(COL_TOTAL, '')} + الخصم "
+                f"{einv.get(COL_WHT_DISCOUNT, '')} = إجمالي SAP {sap.get(COL_TOTAL, '')} — لا يُعد اختلافاً",
+            )
 
     def _log(self, category: str, details: str) -> None:
         self.logs.append(LogEntry(
@@ -1507,6 +1609,16 @@ class InvoiceComparer:
         ignored = [c for c in COMPARABLE_COLUMNS if c not in self.options.selected_columns]
         if not selected:
             raise ComparisonError("لم يتم تحديد أي عمود للمقارنة. اختر عموداً واحداً على الأقل.")
+        if self._sap_side is not None:  # SAP vs e-invoice: party name + tax id are always compared
+            forced = [c for c in (COL_PARTY, COL_TAX_ID) if c in src_1.frame.columns and c in src_2.frame.columns]
+            selected = [c for c in COMPARABLE_COLUMNS if c in selected or c in forced]
+            ignored = [c for c in ignored if c not in forced]
+            purchases = PURCHASE_TEXT in src_1.transaction_type + src_2.transaction_type
+            self._log(
+                "قاعدة الربط الإجباري",
+                "مشتريات: اسم البائع ↔ اسم المورد، والرقم الضريبي للبائع ↔ رقم تسجيل المورد" if purchases
+                else "مبيعات: اسم المشتري ↔ اسم العميل، والرقم الضريبي للمشتري ↔ رقم تسجيل العميل",
+            )
 
         all_present_1 = set(src_1.frame.columns)
         all_present_2 = set(src_2.frame.columns)
@@ -1559,6 +1671,10 @@ class InvoiceComparer:
         self.comparator.receipt_mode = receipt_mode
         purchase_mode = PURCHASE_TEXT in (tx_type_1 or "") and PURCHASE_TEXT in (tx_type_2 or "")
         self.comparator.purchase_mode = purchase_mode
+        kinds = [label_1.split(" (")[0], label_2.split(" (")[0]]
+        self._sap_side = kinds.index(SOURCE_SAP) + 1 if set(kinds) == {SOURCE_SAP, SOURCE_EINV} else None
+        self.comparator.ignore_legal_form = set(kinds) == {SOURCE_SAP, SOURCE_DUMP}
+        self.comparator.translations.clear()
         columns, ignored, missing = self._resolve_columns(src_1, src_2)
         self._log("الأعمدة المقارَنة", ", ".join(columns))
         if ignored:
@@ -1573,6 +1689,11 @@ class InvoiceComparer:
         if has_breakdown and COL_NET in display_columns:
             net_idx = display_columns.index(COL_NET)
             display_columns[net_idx:net_idx] = [COL_EXEMPT_NET, COL_TAXABLE_NET]
+        # discount / fee columns are shown whenever either side has them, compared or not
+        for extra in (COL_WHT_DISCOUNT, COL_INVOICE_DISCOUNT, COL_EXTRA_DISCOUNT, COL_OTHER_FEES):
+            if extra not in display_columns and (extra in src_1.frame.columns or extra in src_2.frame.columns):
+                at = next((i for i, c in enumerate(display_columns) if c in (COL_VAT, COL_TOTAL)), len(display_columns))
+                display_columns.insert(at, extra)
 
         self.progress("جاري تجميع البنود المعفاة والخاضعة وتنظيف الفواتير...")
         rows_1, duplicates_1, merged_1, excluded_1 = self._prepare_invoices(src_1, label_1)
@@ -1669,9 +1790,10 @@ class InvoiceComparer:
                     if j in used_2:
                         continue
                     row_2 = rows_2[j]
-                    if all(self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, "")) for c in compare_order):
+                    if all(self._same(c, row_1, row_2) for c in compare_order):
                         used_2.add(j)
                         matched.append((i, self._merge_display_amounts(row_1, row_2)))
+                        self._log_wht(row_1, row_2)
                         break
                 else:
                     still_unmatched.append(i)
@@ -1695,9 +1817,10 @@ class InvoiceComparer:
                 if core and len(candidates_2) == 1 and core_1_count[core] == 1:
                     j = candidates_2[0]
                     row_2 = rows_2[j]
-                    if all(self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, "")) for c in compare_order):
+                    if all(self._same(c, row_1, row_2) for c in compare_order):
                         used_2.add(j)
                         matched.append((i, self._merge_display_amounts(row_1, row_2)))
+                        self._log_wht(row_1, row_2)
                         normalized_pairs.append((row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, "")))
                         continue
                 still_after_core.append(i)
@@ -1769,7 +1892,7 @@ class InvoiceComparer:
                 row_2 = rows_2[j]
                 score = float(sum(
                     1 for c in columns
-                    if row_1.get(c, "") != "" and self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, ""))
+                    if row_1.get(c, "") != "" and self._same(c, row_1, row_2)
                 ))
                 if invoice_col and row_1.get(invoice_col, "") != "" and row_1.get(invoice_col, "") == row_2.get(invoice_col, ""):
                     score += 2.0
@@ -1781,7 +1904,8 @@ class InvoiceComparer:
             if best_j is not None and best_score >= min_score:
                 paired_2.add(best_j)
                 row_2 = rows_2[best_j]
-                diff_columns = [c for c in columns if not self.comparator.equal(c, row_1.get(c, ""), row_2.get(c, ""))]
+                diff_columns = [c for c in columns if not self._same(c, row_1, row_2)]
+                self._log_wht(row_1, row_2)
                 invoice_1, invoice_2 = row_1.get(COL_INVOICE, ""), row_2.get(COL_INVOICE, "")
                 normalized_note = ""
                 if purchase_mode:
@@ -1803,7 +1927,7 @@ class InvoiceComparer:
                     val_1 = row_1.get(column, "")
                     val_2 = row_2.get(column, "")
                     if column == COL_PARTY:
-                        sim_pct = party_similarity_percent(val_1, val_2)
+                        sim_pct = round(self.comparator.party_ratio(val_1, val_2) * 100.0, 1)
                         text = (
                             f"{column}: [{label_1}: «{val_1 or 'فارغ'}» ≠ {label_2}: «{val_2 or 'فارغ'}»] "
                             f"(نسبة التشابه: {sim_pct}% < {self.options.party_similarity_threshold * 100:.0f}%)"
@@ -1913,6 +2037,10 @@ class InvoiceComparer:
                     row, "فاتورة مكررة", float(to_decimal(row.get(COL_TOTAL, 0))), label, note_dup,
                 ))
 
+        for (english, arabic), translated in self.comparator.translations.items():
+            self._log("ترجمة اسم", f"تمت ترجمة «{english}» إلى «{translated}» وطابقت «{arabic}»")
+        if self.comparator.translator is not None:
+            self.comparator.translator.save()
         result.normalized_invoice_matches = len(normalized_pairs)
         if self.options.normalize_invoice_numbers:
             self._log(
@@ -1989,14 +2117,14 @@ class InvoiceComparer:
         money = 0
         for column in (COL_TOTAL, COL_NET, COL_VAT):
             v1, v2 = row_1.get(column, ""), row_2.get(column, "")
-            if v1 not in ("", "0") and v2 not in ("", "0") and self.comparator.equal(column, v1, v2):
+            if v1 not in ("", "0") and v2 not in ("", "0") and self._same(column, row_1, row_2):
                 money += 1
         gap = _date_gap_days(row_1.get(COL_DATE, ""), row_2.get(COL_DATE, ""))
         near = gap is not None and gap <= PURCHASE_NEAR_DAYS
         t1, t2 = _tax_digits(row_1.get(COL_TAX_ID, "")).strip("0"), _tax_digits(row_2.get(COL_TAX_ID, "")).strip("0")
         tax = "unknown" if not (t1 and t2) else ("equal" if t1 == t2 else "different")
         n1, n2 = row_1.get(COL_PARTY, ""), row_2.get(COL_PARTY, "")
-        name_ok = bool(n1 and n2 and party_similarity_ratio(n1, n2) >= self.options.party_similarity_threshold)
+        name_ok = bool(n1 and n2 and self.comparator.party_ratio(n1, n2) >= self.options.party_similarity_threshold)
 
         if kind in STRONG_LINK_KINDS and self.options.normalize_invoice_numbers or kind == "exact":
             accept = money >= 1 or (gap is not None and gap <= 5) or tax == "equal"
@@ -2189,8 +2317,9 @@ class InvoiceComparer:
         elif normalize_party_name(name_1) == normalize_party_name(name_2):
             extras[PURCHASE_NAME_RESULT_COL] = "✅ متطابق بعد التطبيع"
         else:
-            pct = party_similarity_percent(name_1, name_2)
-            ok = party_similarity_ratio(name_1, name_2) >= self.options.party_similarity_threshold
+            ratio = self.comparator.party_ratio(name_1, name_2)
+            pct = round(ratio * 100.0, 1)
+            ok = ratio >= self.options.party_similarity_threshold
             extras[PURCHASE_NAME_RESULT_COL] = f"✅ متقارب ({pct}%)" if ok else f"❌ مختلف ({pct}%)"
 
         tax_1, tax_2 = _tax_digits(row_1.get(COL_TAX_ID, "")), _tax_digits(row_2.get(COL_TAX_ID, ""))
@@ -2782,6 +2911,23 @@ def _fill(hex_color: str) -> PatternFill:
     return PatternFill(start_color=hex_color, end_color=hex_color, fill_type="solid")
 
 
+_THICK = Side(style="thick", color="000000")
+
+
+def _box_pairs(ws, styles: list[RowStyle], width: int) -> None:
+    """Thick outside border around the two rows of every compared pair."""
+    for index, style in enumerate(styles):
+        if style.kind != "pair":
+            continue
+        first = index == 0 or styles[index - 1].group_id != style.group_id
+        for column in range(1, width + 1):
+            cell = ws.cell(row=index + 2, column=column)
+            old = cell.border
+            cell.border = Border(
+                left=_THICK if column == 1 else old.left, right=_THICK if column == width else old.right,
+                top=_THICK if first else old.top, bottom=old.bottom if first else _THICK)
+
+
 def _set_cell(cell, value, *, is_amount: bool = False) -> None:
     if is_amount:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -2873,6 +3019,9 @@ def build_report_workbook(result: ComparisonResult) -> Workbook:
         if header in style.diff_columns:
             cell.fill, cell.font = _fill("FFFF00"), _FONT_BOLD
             return
+        if header == COL_TOTAL and style.kind == "pair" and COL_TOTAL in result.compared_columns:
+            cell.fill, cell.font = _fill("C6EFCE"), _FONT_BOLD
+            return
         if style.kind == "dup":
             cell.fill, cell.font = _fill("FCE4D6"), _FONT_BOLD
         else:
@@ -2880,6 +3029,7 @@ def build_report_workbook(result: ComparisonResult) -> Workbook:
             cell.font = _FONT_NORMAL
 
     _write_table(details_ws, headers, result.report_rows, style_details)
+    _box_pairs(details_ws, result.row_styles, len(headers))
     _style_header(details_ws, "D9D9D9", Font(color="000000", bold=True))
 
     # 2. Summary sheet
@@ -3033,7 +3183,9 @@ def save_workbook(workbook: Workbook, filename: str, directories: list[Path]) ->
         try:
             directory.mkdir(parents=True, exist_ok=True)
             target = directory / filename
-            workbook.save(target)
+            partial = target.with_name(target.name + ".tmp")
+            workbook.save(partial)
+            os.replace(partial, target)
             return target
         except (PermissionError, OSError) as exc:
             last_error = exc
@@ -3440,12 +3592,15 @@ def build_three_way_workbook(result: ThreeWayResult) -> Workbook:
             style = res.row_styles[index]
             if header in style.diff_columns:
                 cell.fill, cell.font = _fill("FFFF00"), _FONT_BOLD
+            elif header == COL_TOTAL and style.kind == "pair" and COL_TOTAL in res.compared_columns:
+                cell.fill, cell.font = _fill("C6EFCE"), _FONT_BOLD
             elif style.kind == "dup":
                 cell.fill, cell.font = _fill("FCE4D6"), _FONT_BOLD
             else:
                 cell.fill, cell.font = _fill(pair_colors[(style.group_id - 1) % 2]), _FONT_NORMAL
 
         _write_table(pws, pair_headers, res.report_rows, style_pair)
+        _box_pairs(pws, res.row_styles, len(pair_headers))
         _style_header(pws, "D9D9D9", Font(color="000000", bold=True))
 
     _populate_log_sheet(workbook.create_sheet(SHEET_LOG), result.logs)

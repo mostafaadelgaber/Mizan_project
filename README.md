@@ -37,3 +37,5 @@ Build the exe (Windows): double-click `build_exe.bat` (uses `Mizan.spec` and `Ic
 
 SAP merger: `modules/sap_excel_merger.py` (button «دمج ملفات SAP» on the matcher page). Engine = pure openpyxl;
 the dialog takes its palette from core.theme (override with `configure_theme(...)`).
+
+Changes per version: see CHANGELOG.md.

@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import sys
+import time
 import tkinter as tk
 import traceback
 from datetime import datetime
@@ -27,6 +28,7 @@ from core.single_instance import SingleInstance, send_to_primary
 from core.toast import Toast
 from core.tray import Tray, build_icon_image
 from core.ui import button, card, label
+from modules.sorter_engine import STOP_JOIN_SEC
 
 setup_logging()
 log = get_logger("main")
@@ -74,8 +76,6 @@ class MizanApp(ctk.CTk):
         self.after(400, self._enable_drop)
         if initial_pdfs:
             self.after(600, lambda: self.open_pdfs(initial_pdfs))
-        if self.sorter_available():
-            self.after(800, self.sorter.start)
 
     # ------------------------------------------------------------------ thread-safe bridge
     def post(self, fn: Callable[[], None]) -> None:
@@ -170,10 +170,6 @@ class MizanApp(ctk.CTk):
         if name == "dashboard":
             self.dashboard.refresh()
 
-    def sorter_available(self) -> bool:
-        from modules import sorter_engine
-        return sorter_engine.xw is not None and sys.platform == "win32"
-
     # ------------------------------------------------------------------ events
     def _sorter_emit(self, kind: str, payload: dict) -> None:
         self.post(lambda: self._on_sorter_event(kind, payload))
@@ -212,14 +208,17 @@ class MizanApp(ctk.CTk):
         self.renamer.add_paths(paths)
 
     def _on_files_dropped(self, paths: list[str]) -> None:
-        spreadsheets = (".xlsx", ".xlsm", ".xls", ".csv")
-        only_sheets = paths and all(p.lower().endswith(spreadsheets) for p in paths)
-        if only_sheets:
-            self.show_page("matcher")
-            self.matcher.add_dropped(paths)
-        else:
+        sheets = [p for p in paths if p.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))]
+        others = [p for p in paths if p not in sheets]
+        target = None
+        if self._current == "matcher":
+            target = self.matcher.source_at(self.winfo_containing(*self.winfo_pointerxy()))
+        if others:
             self.show_page("renamer")
-            self.renamer.add_paths(paths)
+            self.renamer.add_paths(others)
+        if sheets:
+            self.show_page("matcher")
+            self.matcher.add_dropped(sheets, target)
 
     def handle_ipc(self, message: dict) -> None:
         if message.get("action") == "rename":
@@ -289,21 +288,30 @@ class MizanApp(ctk.CTk):
         def do_quit() -> None:
             if self._quitting:
                 return
+            if any(self._busy.values()) and self.state() == "withdrawn":
+                self.deiconify()
             if any(self._busy.values()) and not messagebox.askokcancel("إغلاق البرنامج", "توجد عملية جارية. هل تريد الإغلاق وإلغاءها؟"):
                 return
             self._quitting = True
             self.toast.dismiss()
+            self.withdraw()  # the window disappears at once; cleanup continues behind it
+            self.sorter_view.popup.withdraw()
             try:
-                self.sorter.stop()
+                self.sorter.stop(wait=False)
                 self.renamer.shutdown()
                 self.tray.stop()
                 if self.ipc:
                     self.ipc.stop()
             finally:
-                self.destroy()
+                self._destroy_when_idle(time.monotonic() + STOP_JOIN_SEC)
         self.post(do_quit)
-        if self.state() == "withdrawn":
-            self.post(self.deiconify)
+
+    def _destroy_when_idle(self, deadline: float) -> None:
+        """Let a running Excel job roll back and restore Excel, without blocking the event loop."""
+        if self.sorter.alive and time.monotonic() < deadline:
+            self.after(50, self._destroy_when_idle, deadline)
+        else:
+            self.destroy()
 
     def _toggle_theme(self) -> None:
         mode = "dark" if ctk.get_appearance_mode() == "Light" else "light"
