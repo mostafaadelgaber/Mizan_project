@@ -16,28 +16,35 @@ import time
 import tkinter as tk
 import traceback
 from datetime import datetime
-from tkinter import messagebox, ttk
 from typing import Callable
 
 import customtkinter as ctk
+from PIL import Image
 
+from core import dialogs as messagebox
 from core import theme
+from core.icons import icon as line_icon
 from core.log import get_logger, setup_logging
 from core.paths import app_data_dir, resource_path
 from core.single_instance import SingleInstance, send_to_primary
 from core.toast import Toast
 from core.tray import Tray, build_icon_image
 from core.ui import button, card, label
+from modules.dashboard_view import TABS, DashboardView
 from modules.sorter_engine import STOP_JOIN_SEC
 
 setup_logging()
 log = get_logger("main")
 
-PAGES = [
-    ("dashboard", "⌂", "الرئيسية"),
-    ("matcher", "⚖", "مراجعة الفواتير"),
-    ("renamer", "✎", "تسمية الـ PDF"),
-    ("sorter", "⚙", "أتمتة الإكسل"),
+NAV = [
+    ("overview", "dashboard", "اللوحة"),
+    ("diffs", "diff", "المختلفة"),
+    ("matched", "matched", "المطابقة"),
+    ("monthly", "monthly", "الشهري"),
+    ("log", "log", "السجل"),
+    ("matcher", "matcher", "مراجعة جديدة"),
+    ("renamer", "renamer", "تسمية PDF"),
+    ("sorter", "sorter", "أتمتة Excel"),
 ]
 ACTIVITY_FILE = "activity.json"
 ACTIVITY_MAX = 30
@@ -45,8 +52,11 @@ ACTIVITY_MAX = 30
 
 class MizanApp(ctk.CTk):
     def __init__(self, initial_pdfs: list[str]) -> None:
-        super().__init__()
         ctk.set_appearance_mode("light")
+        theme.load_font(resource_path("assets/Cairo.ttf"))
+        theme.apply()
+        super().__init__()
+        theme.style_ttk()
         self.title(f"{theme.APP_NAME_AR} | {theme.APP_NAME_EN}  v{theme.APP_VERSION}")
         self.geometry("1180x740")
         self.minsize(1020, 660)
@@ -110,39 +120,41 @@ class MizanApp(ctk.CTk):
             text=f"{theme.DEVELOPER}   •   آخر تحديث: {theme.APP_UPDATED}   •   الإصدار {theme.APP_VERSION}",
         ).pack(expand=True)
 
-        self.body = ctk.CTkFrame(self, fg_color="transparent")
-        self.body.pack(fill="both", expand=True)
-        self.content = ctk.CTkFrame(self.body, fg_color="transparent")
-        self.content.pack(side="left", fill="both", expand=True, padx=(16, theme.SIDEBAR_EXPANDED + 16), pady=12)
-
-        # Classic fixed sidebar on the right (RTL): icon + Arabic title for every section.
-        self.sidebar = ctk.CTkFrame(self.body, width=theme.SIDEBAR_EXPANDED, corner_radius=0, fg_color=theme.C_SIDEBAR)
-        self.sidebar.place(relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
+        self.body = ctk.CTkFrame(self, fg_color=theme.C_CARD, corner_radius=20)
+        self.body.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        self.sidebar = ctk.CTkFrame(self.body, width=theme.RAIL_WIDTH, fg_color=theme.C_CARD, corner_radius=20)
+        self.sidebar.pack(side="right", fill="y", padx=(0, 2), pady=2)
         self.sidebar.pack_propagate(False)
+        ctk.CTkFrame(self.body, width=1, fg_color=theme.C_BORDER, corner_radius=0).pack(side="right", fill="y")
+        surface = ctk.CTkFrame(self.body, fg_color=theme.C_SURFACE, corner_radius=14)
+        surface.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        self.content = ctk.CTkFrame(surface, fg_color="transparent")
+        self.content.pack(fill="both", expand=True, padx=10, pady=8)
 
-        ctk.CTkLabel(self.sidebar, text="⚖", font=ctk.CTkFont(theme.FONT, 30, "bold"), text_color="#FFFFFF").pack(pady=(18, 0))
-        ctk.CTkLabel(self.sidebar, text=theme.APP_NAME_AR, font=ctk.CTkFont(theme.FONT, 20, "bold"), text_color="#FFFFFF").pack()
-        ctk.CTkLabel(self.sidebar, text=theme.APP_NAME_EN, font=ctk.CTkFont(theme.FONT, 11), text_color="#9FC8C8").pack(pady=(0, 18))
+        try:
+            logo = Image.open(resource_path("assets/icon_64.png"))
+            ctk.CTkLabel(self.sidebar, text="", image=ctk.CTkImage(logo, size=(40, 40))).pack(pady=(8, 4))
+        except OSError:
+            label(self.sidebar, theme.APP_NAME_EN, 14, True, anchor="center").pack(pady=(8, 4))
 
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
-        for key, icon, title in PAGES:
-            btn = ctk.CTkButton(
-                self.sidebar, text=f"{title}   {icon}", height=44, corner_radius=10, anchor="e",
-                fg_color="transparent", hover_color=theme.C_SIDEBAR_HOVER, text_color=theme.C_SIDEBAR_TEXT,
-                font=ctk.CTkFont(theme.FONT, 14), command=lambda k=key: self.show_page(k))
-            btn.pack(fill="x", padx=10, pady=3)
+        for key, icon_name, title in NAV:
+            if key == "matcher":
+                ctk.CTkFrame(self.sidebar, height=1, fg_color=theme.C_BORDER).pack(fill="x", padx=18, pady=3)
+            command = (lambda k=key: self.show_results_tab(k)) if key in TABS else (lambda k=key: self.show_page(k))
+            btn = self._rail_button(self.sidebar, icon_name, title, command)
+            btn.pack(padx=6, pady=1)
             self.nav_buttons[key] = btn
-
         bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom.pack(side="bottom", fill="x", pady=12)
-        ctk.CTkButton(
-            bottom, text="تبديل الوضع   ◐", height=38, corner_radius=10, anchor="e", fg_color="transparent",
-            hover_color=theme.C_SIDEBAR_HOVER, text_color=theme.C_SIDEBAR_TEXT,
-            font=ctk.CTkFont(theme.FONT, 13), command=self._toggle_theme).pack(fill="x", padx=10, pady=2)
-        ctk.CTkButton(
-            bottom, text="إنهاء البرنامج   ⏻", height=38, corner_radius=10, anchor="e", fg_color="transparent",
-            hover_color="#8B2E2E", text_color=theme.C_SIDEBAR_TEXT,
-            font=ctk.CTkFont(theme.FONT, 13), command=self.quit_app).pack(fill="x", padx=10, pady=2)
+        bottom.pack(side="bottom", pady=6)
+        self._rail_button(bottom, "exit", "إنهاء", self.quit_app).pack(side="bottom")
+        self._rail_button(bottom, "theme", "الوضع", self._toggle_theme).pack(side="bottom")
+
+    def _rail_button(self, parent, icon_name: str, title: str, command) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            parent, text=title, image=line_icon(icon_name), compound="top", width=80, height=44, corner_radius=12,
+            fg_color="transparent", hover_color=theme.C_TINT, text_color=theme.C_MUTED,
+            font=ctk.CTkFont(theme.FONT, 10), command=command)
 
     # ------------------------------------------------------------------ pages
     def _build_pages(self) -> None:
@@ -150,25 +162,34 @@ class MizanApp(ctk.CTk):
         from modules.renamer_view import RenamerView
         from modules.sorter_view import SorterView
 
-        self.pages: dict[str, ctk.CTkFrame] = {}
-        self.dashboard = DashboardView(self.content, self)
+        self.dashboard = DashboardView(self.content, self, lambda parent: HomePanel(parent, self))
         self.matcher = MatcherView(self.content, self)
         self.renamer = RenamerView(self.content, self)
         self.sorter_view = SorterView(self.content, self)
         self.pages = {"dashboard": self.dashboard, "matcher": self.matcher, "renamer": self.renamer, "sorter": self.sorter_view}
         self._current = ""
 
+    def show_results(self, views: list) -> None:
+        """Show one comparison run in the dashboard."""
+        self.dashboard.set_views(views)
+        self.show_page("dashboard")
+
+    def show_results_tab(self, tab: str) -> None:
+        self.dashboard.show_tab(tab)
+        self.show_page("dashboard")
+
     def show_page(self, name: str) -> None:
-        if name == self._current:
-            return
-        for key, page in self.pages.items():
-            page.pack_forget()
-            self.nav_buttons[key].configure(fg_color="transparent")
-        self.pages[name].pack(fill="both", expand=True)
-        self.nav_buttons[name].configure(fg_color=theme.C_SIDEBAR_ACTIVE)
-        self._current = name
-        if name == "dashboard":
-            self.dashboard.refresh()
+        if name != self._current:
+            for page in self.pages.values():
+                page.pack_forget()
+            self.pages[name].pack(fill="both", expand=True)
+            self._current = name
+            if name == "dashboard" and not self.dashboard.views:
+                self.dashboard.home.refresh()
+        active = self.dashboard.tab if name == "dashboard" else name
+        for key, btn in self.nav_buttons.items():
+            btn.configure(fg_color=theme.C_TINT_2 if key == active else "transparent",
+                          text_color=theme.C_ACCENT if key == active else theme.C_MUTED)
 
     # ------------------------------------------------------------------ events
     def _sorter_emit(self, kind: str, payload: dict) -> None:
@@ -179,7 +200,7 @@ class MizanApp(ctk.CTk):
             return
         self.sorter_view.handle_event(kind, payload)
         if kind in ("state", "done"):
-            self.dashboard.refresh()
+            self.dashboard.home.refresh()
 
     def toast_error(self, message: str) -> None:
         self.toast.show("✕  " + message, bg="#B42318")
@@ -191,7 +212,7 @@ class MizanApp(ctk.CTk):
             (app_data_dir() / ACTIVITY_FILE).write_text(json.dumps(self.activity, ensure_ascii=False), encoding="utf-8")
         except OSError as exc:
             log.warning("Could not save activity: %s", exc)
-        self.dashboard.refresh()
+        self.dashboard.home.refresh()
 
     @staticmethod
     def _load_activity() -> list[dict]:
@@ -314,14 +335,9 @@ class MizanApp(ctk.CTk):
             self.destroy()
 
     def _toggle_theme(self) -> None:
-        mode = "dark" if ctk.get_appearance_mode() == "Light" else "light"
-        ctk.set_appearance_mode(mode)
-        style = ttk.Style()
-        dark = mode == "dark"
-        style.configure("Mizan.Treeview", background="#21262B" if dark else "#FFFFFF",
-                        fieldbackground="#21262B" if dark else "#FFFFFF", foreground="#EAEFF3" if dark else "#1B2733")
-        style.configure("Mizan.Treeview.Heading", background="#2A2F35" if dark else "#EEF2F5",
-                        foreground="#EAEFF3" if dark else "#1B2733")
+        ctk.set_appearance_mode("dark" if ctk.get_appearance_mode() == "Light" else "light")
+        theme.style_ttk()
+        self.dashboard.render()
 
     def report_callback_exception(self, exc_type, exc_value, exc_tb) -> None:
         log.error("Unhandled UI error:\n%s", "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
@@ -331,7 +347,9 @@ class MizanApp(ctk.CTk):
             pass
 
 
-class DashboardView(ctk.CTkFrame):
+class HomePanel(ctk.CTkFrame):
+    """Shown in the dashboard until the first comparison of this session."""
+
     def __init__(self, parent, app: MizanApp) -> None:
         super().__init__(parent, fg_color="transparent")
         self.app = app
@@ -340,6 +358,7 @@ class DashboardView(ctk.CTkFrame):
         label(head, f"{theme.APP_NAME_AR}  {theme.APP_NAME_EN}", 24, True).pack(anchor="e")
         label(head, theme.APP_SUBTITLE, 13, muted=True).pack(anchor="e")
 
+        button(self, "ابدأ مراجعة جديدة", lambda: self._go("matcher"), width=200, height=42).pack(anchor="e", pady=(0, 10))
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x")
         for i in range(3):

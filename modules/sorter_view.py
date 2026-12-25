@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox
+from core import dialogs as messagebox
 
 import customtkinter as ctk
 

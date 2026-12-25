@@ -4,12 +4,14 @@ import os
 import re
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
+from core import dialogs as messagebox
 from typing import Callable, Dict, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table
+from core.reports import reports_dir
 
 # Optional Drag-and-Drop support for Windows/Tkinter
 try:
@@ -351,7 +353,7 @@ def merge_sap_excel_files(
     - Auto-sorts files by month (Jan -> Dec) from Posting Date.
     - Sorts all data rows ascending by Posting Date (keeping Month column aligned).
     - Preserves exact SAP formatting via openpyxl style copy.
-    - Saves to Merged_Output/SAP_Merged_YYYY_MM_DD_HHMM.xlsx (with _v1, _v2... if needed).
+    - Saves to Documents/المراجعة/SAP_Merged_YYYY_MM_DD_HHMM.xlsx (with _v1, _v2... if needed).
     """
     if not filepaths:
         raise ValueError("No files selected.")
@@ -516,8 +518,7 @@ def merge_sap_excel_files(
 
     # Save to separate folder: Merged_Output (never overwrite)
     if not output_dir:
-        base_folder = os.path.dirname(os.path.abspath(first_file))
-        output_dir = os.path.join(base_folder, "Merged_Output")
+        output_dir = str(reports_dir())
 
     output_path = _build_unique_output_path(output_dir)
     template_wb.save(output_path)
@@ -832,7 +833,7 @@ class SAPMergerDialog(ctk.CTkToplevel if ctk else object):  # type: ignore[misc]
         self.merge_btn.pack(side="right")
         self.open_btn = self._button(footer, "فتح الملف المدموج", self._open_merged, "neutral", 170, height=44)
         # packed only once a merged file exists (see _show_open_button)
-        self._label(footer, "SAP Excel Merger  |  Merged_Output", 11, color="muted").pack(side="left", anchor="s")
+        self._label(footer, "SAP Excel Merger  |  Documents\\المراجعة", 11, color="muted").pack(side="left", anchor="s")
 
         # Collapsible log panel (same style as the application's operations log)
         self.log_panel = _LogPanel(self, t)

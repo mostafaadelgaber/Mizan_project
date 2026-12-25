@@ -12,7 +12,7 @@ Structure:
 
     version.py                   single source of the app version (see VERSIONING.md)
     bump_version.py              bump patch/minor/major + git pre-commit hook
-    main.py                      shell: icon rail sidebar, dashboard, footer, tray, drag & drop, IPC
+    main.py                      shell: icon rail, dashboard home, footer, tray, drag & drop, IPC
     core/                        paths, logging, single instance, toast, tray, drag & drop, UI helpers
     modules/matcher_engine.py    invoice matching engine (Decimal logic, reports, history)
     modules/matcher_view.py      matching page

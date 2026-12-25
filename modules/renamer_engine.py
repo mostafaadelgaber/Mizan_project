@@ -56,7 +56,7 @@ _RE_HEADER = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*-\s*\(")
 _RE_DASH_PAREN = re.compile(r"\s*-\s*\(")
 _RE_PDF = re.compile(r"\.pdf$", re.IGNORECASE)
 _RE_UNDEFINED = re.compile(r"^undefined(?:\s+(.+))?$", re.IGNORECASE)
-_RE_REG_PREFIX = re.compile(r"^[A-Za-z0-9_-]+\s+(.+)$")
+_RE_REG_PREFIX = re.compile(r"^(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+\s+(.+)$")  # a registration number has a digit
 _RE_LATIN = re.compile(r"[A-Za-z]")
 _RE_ARABIC = re.compile(r"[\u0600-\u06FF]")
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}

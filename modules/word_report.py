@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.log import get_logger
+from core.reports import unique_path
 from modules.matcher_engine import COL_INVOICE, COL_PARTY
 from version import APP_VERSION
 
@@ -279,7 +280,7 @@ def build_three_way_docx(result, company: str, files: dict, source_order: list, 
 
 
 def save_document(doc, path: Path) -> Path:
-    path = Path(path)
+    path = unique_path(Path(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(path))
     log.info("Word summary saved: %s", path)

@@ -7,7 +7,7 @@ from typing import Callable
 
 from core.toast import _work_area
 
-BG, CARD, ACCENT = "#1E293B", "#0F172A", "#38BDF8"
+BG, CARD, ACCENT = "#24485C", "#1E293B", "#8CC4EA"
 WIDTH = 365
 
 

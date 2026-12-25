@@ -10,7 +10,8 @@ import tkinter as tk
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
+from core import dialogs as messagebox
 from typing import Optional
 
 import customtkinter as ctk
@@ -114,19 +115,16 @@ class RenamerView(ctk.CTkFrame):
         table.grid(row=3, column=0, sticky="nsew")
         table.grid_columnconfigure(0, weight=1)
         table.grid_rowconfigure(0, weight=1)
-        style = ttk.Style()
-        style.configure("Mizan.Treeview", rowheight=26, font=(theme.FONT, 10))
-        style.configure("Mizan.Treeview.Heading", font=(theme.FONT, 10, "bold"))
         self.tree = ttk.Treeview(table, columns=("new", "old", "status"), show="headings", style="Mizan.Treeview", height=6)
         for col, text, width in (("status", "الحالة", 110), ("old", "الاسم الحالي", 280), ("new", "الاسم الجديد", 380)):
             self.tree.heading(col, text=text, anchor="e")
             self.tree.column(col, width=width, anchor="e")
         self.tree["displaycolumns"] = ("status", "old", "new")
         self.tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
-        self.tree.tag_configure("ready", foreground="#1F7A3D")
-        self.tree.tag_configure("skip", foreground="#B7791F")
-        self.tree.tag_configure("done", foreground="#1F8A8A")
-        self.tree.tag_configure("error", foreground="#C0392B")
+        self.tree.tag_configure("ready", foreground="#047857")
+        self.tree.tag_configure("skip", foreground="#92400E")
+        self.tree.tag_configure("done", foreground="#2E75B6")
+        self.tree.tag_configure("error", foreground="#BE123C")
 
         bottom = ctk.CTkFrame(self, fg_color="transparent")
         bottom.grid(row=4, column=0, sticky="ew", pady=(8, 0))

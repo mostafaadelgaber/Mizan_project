@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.9 (2026-12-25)
+
+- New visual identity from the reference dashboard: icon rail on the right, white frame, pastel KPI cards, Cairo font (bundled, OFL), themed dialogs and tables.
+- Dashboard for every comparison mode: KPIs, status chart, full list of differences (search / filter / sort), matched, monthly, log, side-by-side invoice details, net total and VAT breakdown, CSV export.
+- New logo and Icon.ico (tools/make_logo.py).
+- Reports go to Documents\المراجعة with names by side, mode, sources and time; existing files are never overwritten.
+- "Open Excel / Word automatically" settings, off by default and remembered.
+- Faster sales comparison (4,000 invoices: 13.2 s -> 1.4 s on Linux) with identical results.
+- Renamer no longer drops the first English word of a company name that has no registration number.
+
 ## 1.8.1 (2026-12-24)
 
 - Build: `Mizan.spec` is now in the repository (`*.spec` in .gitignore had excluded it, so a fresh clone could not run `build_exe.bat`).

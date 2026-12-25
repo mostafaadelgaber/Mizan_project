@@ -5,10 +5,9 @@ from __future__ import annotations
 
 import threading
 import traceback
-from datetime import datetime
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 from typing import Optional
 
 import customtkinter as ctk
@@ -17,6 +16,10 @@ from core import theme
 from core.log import get_logger
 from core.ui import ProgressRow, button, card, label, page_header
 from modules import matcher_engine as eng
+from core import dialogs as messagebox
+from core import reports
+from modules import report_data
+from modules.widgets import popup
 from modules import word_report
 
 log = get_logger("matcher")
@@ -58,6 +61,7 @@ class MatcherView(ctk.CTkFrame):
             "translate": tk.BooleanVar(value=False),
         }
         self.col_vars = {c: tk.BooleanVar(value=True) for c in eng.COMPARABLE_COLUMNS}
+        self.open_vars = {k: tk.BooleanVar(value=v) for k, v in reports.load_settings().items()}
         self._build()
 
     # ---------------------------------------------------------------- layout
@@ -66,15 +70,18 @@ class MatcherView(ctk.CTkFrame):
         page_header(self, "مراجعة ومطابقة الفواتير", "قارن ملفات SAP والفواتير الإلكترونية وإكسل التفريغ بدقة محاسبية").grid(
             row=0, column=0, sticky="ew", pady=(0, 8))
 
-        tiles = ctk.CTkFrame(self, fg_color="transparent")
-        tiles.grid(row=1, column=0, sticky="ew")
+        form = ctk.CTkScrollableFrame(self, fg_color="transparent", height=100)
+        form.grid(row=1, column=0, sticky="nsew")
+        self.grid_rowconfigure(1, weight=1)
+        tiles = ctk.CTkFrame(form, fg_color="transparent")
+        tiles.pack(fill="x")
         for i in range(3):
             tiles.grid_columnconfigure(i, weight=1, uniform="tile")
         for col, source in enumerate(reversed(eng.SOURCE_TYPES)):  # RTL: first source on the right
             self._build_tile(tiles, source, col)
 
-        middle = ctk.CTkFrame(self, fg_color="transparent")
-        middle.grid(row=2, column=0, sticky="ew", pady=8)
+        middle = ctk.CTkFrame(form, fg_color="transparent")
+        middle.pack(fill="x", pady=8)
         middle.grid_columnconfigure(0, weight=3, uniform="mid")
         middle.grid_columnconfigure(1, weight=2, uniform="mid")
         left = ctk.CTkFrame(middle, fg_color="transparent")
@@ -87,10 +94,15 @@ class MatcherView(ctk.CTkFrame):
         bottom.grid(row=3, column=0, sticky="ew")
         self.progress = ProgressRow(bottom)
         self.progress.pack(fill="x", padx=14, pady=(10, 4))
+        switches = ctk.CTkFrame(bottom, fg_color="transparent")
+        switches.pack(fill="x", padx=14)
         actions = ctk.CTkFrame(bottom, fg_color="transparent")
         actions.pack(fill="x", padx=14, pady=(4, 12))
         self.run_btn = button(actions, "ابدأ المطابقة", self._start, width=150)
         self.run_btn.pack(side="right")
+        for key, text in (("open_word", "فتح Word تلقائياً"), ("open_excel", "فتح Excel تلقائياً")):
+            ctk.CTkSwitch(switches, text=text, variable=self.open_vars[key], command=self._save_open_settings,
+                          font=ctk.CTkFont(theme.FONT, 11), switch_width=34, switch_height=18).pack(side="right", padx=(12, 0))
         self.open_btn = button(actions, "فتح التقرير", self._open_report, "neutral", width=110, state="disabled")
         self.open_btn.pack(side="right", padx=6)
         button(actions, "التقارير المجمعة", self._open_consolidated, "neutral", width=130).pack(side="right")
@@ -98,6 +110,16 @@ class MatcherView(ctk.CTkFrame):
         button(actions, "دمج ملفات SAP", self._open_sap_merger, "neutral", width=120).pack(side="left", padx=6)
         self.summary = label(actions, "", 12, muted=True)
         self.summary.pack(side="left", padx=12)
+
+    def _save_open_settings(self) -> None:
+        reports.save_settings({k: v.get() for k, v in self.open_vars.items()})
+
+    def _open_if_enabled(self, excel: list, word: list = ()) -> None:
+        for setting, paths in (("open_excel", excel), ("open_word", word)):
+            if self.open_vars[setting].get():
+                for path in paths:
+                    if not eng.open_with_default_app(path):
+                        self.app.toast_error("تعذر فتح الملف: " + path.name)
 
     def _build_tile(self, parent, source: str, column: int) -> None:
         icon, caption = TILE_META[source]
@@ -129,7 +151,7 @@ class MatcherView(ctk.CTkFrame):
         button(head, "تحديد الكل", lambda: self._set_all(True), "neutral", width=70).pack(side="left", padx=4)
         grid = ctk.CTkFrame(box, fg_color="transparent")
         grid.pack(fill="x", padx=12, pady=(0, 8))
-        per_row = 4
+        per_row = 3
         for i in range(per_row):
             grid.grid_columnconfigure(i, weight=1)
         for idx, name in enumerate(eng.COMPARABLE_COLUMNS):
@@ -182,7 +204,7 @@ class MatcherView(ctk.CTkFrame):
         out = ctk.CTkFrame(box, fg_color="transparent")
         out.pack(fill="x", padx=12, pady=(6, 10))
         button(out, "مجلد الحفظ", self._choose_output, "neutral", width=90).pack(side="right")
-        self.out_label = label(out, "بجوار أول ملف", 11, muted=True)
+        self.out_label = label(out, "Documents\\المراجعة", 11, muted=True)
         self.out_label.pack(side="right", padx=8)
         return box
 
@@ -295,17 +317,18 @@ class MatcherView(ctk.CTkFrame):
         company = self.company_var.get().strip() or "شركة غير محددة"
         self._want_word = self.opt_vars["word_report"].get()  # read on the UI thread
         self._outcomes = []
+        self._views = []
+        output_dir = self.output_dir or reports.reports_dir()
         self._set_busy(True)
         self.progress.reset("جاري البدء...")
         target = self._worker_three_way if three_way else self._worker
         threading.Thread(
-            target=target, args=(jobs, company, self.period_var.get().strip(), options, self.output_dir),
+            target=target, args=(jobs, company, self.period_var.get().strip(), options, output_dir),
             daemon=True, name="matcher-worker").start()
 
     def _worker(self, jobs, company, period, options, output_dir) -> None:
         total = len(jobs)
         try:
-            default_dir = jobs[0].path_1.parent
             for index, job in enumerate(jobs, start=1):
                 stage = {"n": 0}
                 base = (index - 1) / total
@@ -320,9 +343,9 @@ class MatcherView(ctk.CTkFrame):
                 result = comparer.compare(job.path_1, job.path_2, label_1, label_2, job.tx_1, job.tx_2,
                                           company_name=company, period=period)
                 self.app.post(lambda b=base: self.progress.update_progress(b + (STAGES_PER_JOB - 1) / STAGES_PER_JOB / total, "جاري إنشاء تقرير Excel وتنسيقه..."))
-                prefix = "Report" if total == 1 else f"Report_{index}"
-                filename = eng.build_report_filename(company, result.detected_period, prefix=prefix)
-                report_path = eng.save_report(result, filename, [output_dir or default_dir])
+                sources = [report_data.eng.SHORT_SOURCE[job.type_1], report_data.eng.SHORT_SOURCE[job.type_2]]
+                filename = reports.report_name("مراجعة", (job.tx_1, job.tx_2), sources, company)
+                report_path = eng.save_report(result, filename, [output_dir])
                 word_path = self._save_word(
                     lambda: word_report.build_two_way_docx(result, company, job.path_1.name, job.path_2.name), report_path)
                 record = eng.build_review_record(
@@ -336,7 +359,8 @@ class MatcherView(ctk.CTkFrame):
                 outcome = eng.ComparisonOutcome(result=result, report_path=report_path, job=job,
                                                 company_name=company, summary=str(record.get("notes_summary", "")),
                                                 word_report_path=word_path)
-                self.app.post(lambda o=outcome: self._outcomes.append(o))
+                self._outcomes.append(outcome)  # read by the UI only after _on_done
+            self._views = report_data.build_views(self._outcomes)
             self.app.post(self._on_done)
         except Exception as exc:
             trace = traceback.format_exc()
@@ -377,8 +401,9 @@ class MatcherView(ctk.CTkFrame):
             result = eng.ThreeWayComparer(options, progress=on_progress).compare(paths, tx_types, company_name=company, period=period)
             self.app.post(lambda: self.progress.update_progress(0.96, "جاري إنشاء تقرير Excel وتنسيقه..."))
             workbook = eng.build_three_way_workbook(result)
-            filename = eng.build_report_filename(company, result.detected_period, prefix="Report_3Way")
-            report_path = eng.save_workbook(workbook, filename, [output_dir or paths[eng.SOURCE_SAP].parent])
+            filename = reports.report_name("مراجعة", [j.tx_1 for j in jobs] + [j.tx_2 for j in jobs],
+                                           [eng.SHORT_SOURCE[s] for s in eng.SOURCE_TYPES], company)
+            report_path = eng.save_workbook(workbook, filename, [output_dir])
             summary = (f"مطابقة في الثلاثة {result.counts[eng.STATE_OK]} | اختلافات {result.counts[eng.STATE_DIFF]} | "
                        f"ناقصة {result.counts[eng.STATE_MISSING]}")
             eng.add_history_entry(
@@ -393,7 +418,8 @@ class MatcherView(ctk.CTkFrame):
                 {"ok": eng.STATE_OK, "diff": eng.STATE_DIFF, "missing": eng.STATE_MISSING}), report_path)
             outcome = eng.ThreeWayOutcome(result=result, report_path=report_path, company_name=company, summary=summary,
                                           word_report_path=word_path)
-            self.app.post(lambda o=outcome: self._outcomes.append(o))
+            self._outcomes.append(outcome)  # read by the UI only after _on_done
+            self._views = report_data.build_views(self._outcomes)
             self.app.post(self._on_done)
         except Exception as exc:
             trace = traceback.format_exc()
@@ -421,11 +447,8 @@ class MatcherView(ctk.CTkFrame):
             names += "\nتقرير Word المختصر: " + "، ".join(p.name for p in word_files)
         self.app.toast.show("✔  تمت المراجعة بنجاح")
         self.app.record_activity("المطابقة", f"تم حفظ التقرير: {names}")
-        if messagebox.askyesno("اكتملت المطابقة", f"تم إنشاء التقرير بنجاح:\n{names}\n\nهل تريد فتحه الآن؟"):
-            for o in self._outcomes:
-                eng.open_with_default_app(o.report_path)
-            for path in word_files:
-                eng.open_with_default_app(path)
+        self._open_if_enabled([o.report_path for o in self._outcomes], word_files)
+        self.app.show_results(self._views)
 
     def _on_error(self, exc: Exception, trace: str) -> None:
         self._set_busy(False)
@@ -460,13 +483,11 @@ class MatcherView(ctk.CTkFrame):
 
     def _on_sap_merged(self, summary: str, out_path: str) -> None:
         self.app.toast.show("✔  تم دمج ملفات SAP")
+        self._open_if_enabled([Path(out_path)])
         self.app.record_activity("دمج SAP", f"{summary} — {Path(out_path).name}")
 
     def _open_history(self) -> None:
-        win = ctk.CTkToplevel(self)
-        win.title("سجل المراجعات")
-        win.geometry("560x520")
-        win.after(120, win.lift)
+        win = popup(self, "سجل المراجعات", 620, 560)
         box = ctk.CTkScrollableFrame(win, fg_color="transparent")
         box.pack(fill="both", expand=True, padx=10, pady=10)
         entries = list(reversed(eng.load_history()))[: eng.HISTORY_VISIBLE_ENTRIES]
@@ -488,24 +509,14 @@ class MatcherView(ctk.CTkFrame):
                 label(item, "التقرير غير متاح", 11, muted=True).pack(fill="x", padx=10, pady=(0, 8))
 
     def _target_dirs(self) -> list[Path]:
-        if self.output_dir:
-            return [self.output_dir]
-        for s in eng.SOURCE_TYPES:
-            if self.paths[s]:
-                return [self.paths[s].parent]
-        if self.last_report:
-            return [self.last_report.parent]
-        return [Path.home() / "Documents"]
+        return [self.output_dir or reports.reports_dir()]
 
     def _open_consolidated(self) -> None:
         records = eng.load_saved_reviews()
         if not records:
             messagebox.showinfo("لا توجد بيانات", "لا توجد مراجعات محفوظة لإنشاء تقارير مجمعة.")
             return
-        win = ctk.CTkToplevel(self)
-        win.title("التقارير المجمعة")
-        win.geometry("420x440")
-        win.after(120, win.lift)
+        win = popup(self, "التقارير المجمعة", 440, 460)
         companies = sorted({str(r.get("company_name", "")).strip() for r in records if str(r.get("company_name", "")).strip()})
         company_var = tk.StringVar(value=companies[0] if companies else "")
         period_vars: dict[str, tk.BooleanVar] = {}
@@ -533,12 +544,11 @@ class MatcherView(ctk.CTkFrame):
     def _master_sheet(self, records) -> None:
         try:
             wb = eng.build_master_workbook(records)
-            saved = eng.save_workbook(wb, f"Master_Reviewed_Files_{datetime.now():%Y-%m-%d_%H-%M-%S}.xlsx", self._target_dirs())
+            saved = eng.save_workbook(wb, reports.report_name("الشيت_المجمع"), self._target_dirs())
             self.last_report = saved
             self.open_btn.configure(state="normal")
             self.app.toast.show("✔  تم إنشاء الشيت المجمع")
-            if messagebox.askyesno("تم إنشاء الشيت المجمع", f"{saved.name}\n\nهل تريد فتحه الآن؟"):
-                eng.open_with_default_app(saved)
+            self._open_if_enabled([saved])
         except Exception as exc:
             log.exception("Master sheet failed")
             messagebox.showerror("خطأ", eng.describe_error(exc))
@@ -553,13 +563,11 @@ class MatcherView(ctk.CTkFrame):
             return
         try:
             wb = eng.build_multimonth_workbook(records, company, periods)
-            tag = "_".join(periods[:4]) + ("_etc" if len(periods) > 4 else "")
-            saved = eng.save_workbook(wb, eng.build_report_filename(company, tag, prefix="MultiMonth_Diffs"), self._target_dirs())
+            saved = eng.save_workbook(wb, reports.report_name("تقرير_الشهور", company=company), self._target_dirs())
             self.last_report = saved
             self.open_btn.configure(state="normal")
             self.app.toast.show("✔  تم إنشاء التقرير المجمع")
-            if messagebox.askyesno("تم إنشاء التقرير المجمع", f"{saved.name}\n\nهل تريد فتحه الآن؟"):
-                eng.open_with_default_app(saved)
+            self._open_if_enabled([saved])
         except Exception as exc:
             log.exception("Multi-month report failed")
             messagebox.showerror("خطأ", eng.describe_error(exc))

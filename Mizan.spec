@@ -3,7 +3,7 @@
 #   build:  pyinstaller --noconfirm --clean Mizan.spec      (or run build_exe.bat)
 from PyInstaller.utils.hooks import collect_all
 
-datas, binaries, hiddenimports = [("Icon.ico", ".")], [], []
+datas, binaries, hiddenimports = [("Icon.ico", "."), ("assets", "assets")], [], []
 for package in ("customtkinter", "xlwings", "deep_translator", "docx", "pystray"):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)

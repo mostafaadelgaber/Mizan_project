@@ -33,6 +33,7 @@ from openpyxl.utils import get_column_letter
 
 from core.paths import app_data_dir
 from core.log import get_logger
+from core.reports import unique_path
 from modules.translation import Translator
 from version import APP_VERSION, LAST_UPDATE
 
@@ -419,6 +420,7 @@ def normalize_cell(value: object, *, strip_id_separators: bool = False) -> str:
     return text
 
 
+@lru_cache(maxsize=65536, typed=True)
 def normalize_invoice_id(value: object) -> str:
     """Normalize an invoice number (whitespace, digits, trailing '.0')."""
     if _is_blank(value):
@@ -1864,6 +1866,14 @@ class InvoiceComparer:
             result.ambiguous_links = len(ambiguous_1)
 
         min_score = min(MIN_PAIR_SCORE, float(len(columns)))
+        # rows of side 2 by invoice number: the only ones whose invoice column can count as equal
+        invoice_index: dict[str, set[int]] = defaultdict(set)
+        if invoice_col and not purchase_mode:
+            for j in remaining_2:
+                number = rows_2[j].get(COL_INVOICE, "")
+                invoice_index[normalize_invoice_id(number)].add(j)
+                if _core_invoice_number(number):
+                    invoice_index[_core_invoice_number(number)].add(j)
         pairs: list[tuple] = []
         paired_2: set[int] = set()
         late_matched: list[dict] = []
@@ -1886,20 +1896,34 @@ class InvoiceComparer:
                 if core_1:
                     candidates.update(core_index_2.get(core_1, ()))
                 best_j, best_score = None, 0.0
-            for j in sorted(candidates):
-                if j in paired_2:
-                    continue
+            number = row_1.get(COL_INVOICE, "")
+            same_number: set[int] = set()
+            if invoice_col and number and not purchase_mode:
+                same_number = invoice_index.get(normalize_invoice_id(number), set()) | invoice_index.get(
+                    _core_invoice_number(number) or normalize_invoice_id(number), set())
+
+            def score_of(j: int) -> float:
                 row_2 = rows_2[j]
-                score = float(sum(
-                    1 for c in columns
-                    if row_1.get(c, "") != "" and self._same(c, row_1, row_2)
-                ))
+                score = float(sum(1 for c in columns if row_1.get(c, "") != "" and self._same(c, row_1, row_2)))
                 if invoice_col and row_1.get(invoice_col, "") != "" and row_1.get(invoice_col, "") == row_2.get(invoice_col, ""):
                     score += 2.0
                 elif core_1 and core_1 == _core_invoice_number(row_2.get(COL_INVOICE, "")):
                     score += 2.0
-                if score > best_score:
-                    best_score, best_j = score, j
+                return score
+
+            # same-number rows first: any other row scores at most len(columns) - 1
+            for group in (sorted(same_number), None):
+                if group is None:
+                    if best_score > sum(row_1.get(c, "") != "" for c in columns) - 1 and same_number:
+                        break
+                    group = sorted(candidates - same_number)
+                for j in group:
+                    if j in paired_2:
+                        continue
+                    score = score_of(j)
+                    # ties keep the earliest row, as a single ordered pass would
+                    if score > best_score or (score == best_score and best_j is not None and j < best_j):
+                        best_score, best_j = score, j
 
             if best_j is not None and best_score >= min_score:
                 paired_2.add(best_j)
@@ -2503,6 +2527,8 @@ class InvoiceComparer:
     @staticmethod
     def _merge_display_amounts(row_1: dict, row_2: dict) -> dict:
         out = dict(row_1)
+        out["_other_total"], out["_other_vat"] = row_2.get(COL_TOTAL, "0"), row_2.get(COL_VAT, "0")
+        out["_other_wht"] = row_2.get(COL_WHT_DISCOUNT, "0")
         if to_decimal(row_1.get(COL_EXEMPT_NET, 0)) == _ZERO and to_decimal(row_1.get(COL_TAXABLE_NET, 0)) == _ZERO:
             out[COL_EXEMPT_NET] = row_2.get(COL_EXEMPT_NET, "0")
             out[COL_TAXABLE_NET] = row_2.get(COL_TAXABLE_NET, "0")
@@ -3182,7 +3208,7 @@ def save_workbook(workbook: Workbook, filename: str, directories: list[Path]) ->
     for directory in candidates:
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            target = directory / filename
+            target = unique_path(directory / filename)  # never overwrite an older report
             partial = target.with_name(target.name + ".tmp")
             workbook.save(partial)
             os.replace(partial, target)
